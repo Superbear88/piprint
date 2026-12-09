@@ -3,6 +3,36 @@ set -euo pipefail
 
 echo "=== Alpine Headless Printserver Builder (Linux & macOS | 100% Offline) ==="
 
+# Safe prompt helpers (handle both interactive TTYs and piped stdin in CI/tests)
+prompt_read() {
+    local prompt_text="$1"
+    local var_name="$2"
+    local val=""
+    if [[ -t 0 ]]; then
+        read -rp "$prompt_text" val
+    else
+        printf "%s" "$prompt_text"
+        IFS= read -r val || true
+        echo ""
+    fi
+    printf -v "$var_name" "%s" "$val"
+}
+
+prompt_secret() {
+    local prompt_text="$1"
+    local var_name="$2"
+    local val=""
+    if [[ -t 0 ]]; then
+        read -rsp "$prompt_text" val
+        echo ""
+    else
+        printf "%s" "$prompt_text"
+        IFS= read -r val || true
+        echo ""
+    fi
+    printf -v "$var_name" "%s" "$val"
+}
+
 # ------------------------------------------------------------------------------
 # 1. Interactive Target / SD Card Selection (Linux & macOS)
 # ------------------------------------------------------------------------------
@@ -29,12 +59,12 @@ echo "  [c] Enter custom path"
 
 TARGET_DIR=""
 while [[ -z "$TARGET_DIR" ]]; do
-    read -rp "Target selection [0]: " CHOICE
+    prompt_read "Target selection [0]: " CHOICE
     CHOICE="${CHOICE:-0}"
     if [[ "$CHOICE" == "0" ]]; then
         TARGET_DIR="."
     elif [[ "$CHOICE" == "c" || "$CHOICE" == "C" ]]; then
-        read -rp "Custom path: " CUSTOM_PATH
+        prompt_read "Custom path: " CUSTOM_PATH
         if [[ -d "$CUSTOM_PATH" && -w "$CUSTOM_PATH" ]]; then
             TARGET_DIR="$CUSTOM_PATH"
         else
@@ -54,7 +84,7 @@ echo ""
 # 2. Optional: Download & Extract Alpine Linux RPi Base Image to SD Card
 # ------------------------------------------------------------------------------
 if [[ ! -f "$TARGET_DIR/boot/vmlinuz-rpi" ]]; then
-    read -rp "Alpine Linux base files not found on $TARGET_DIR. Download & extract latest RPi aarch64 release? [Y/n]: " DL_BASE
+    prompt_read "Alpine Linux base files not found on $TARGET_DIR. Download & extract latest RPi aarch64 release? [Y/n]: " DL_BASE
     DL_BASE="${DL_BASE:-Y}"
     if [[ "$DL_BASE" =~ ^[YyJj]$ ]]; then
         RPI_REL_URL="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64"
@@ -79,33 +109,29 @@ fi
 # 3. Wi-Fi & Credentials Setup
 # ------------------------------------------------------------------------------
 while [[ -z "${WIFI_SSID:-}" ]]; do
-    read -rp "POS Wi-Fi SSID: " WIFI_SSID
+    prompt_read "POS Wi-Fi SSID: " WIFI_SSID
 done
 
 while true; do
-    read -rsp "POS Wi-Fi Password: " WIFI_PSK
-    echo ""
+    prompt_secret "POS Wi-Fi Password: " WIFI_PSK
     [[ -z "$WIFI_PSK" ]] && continue
-    read -rsp "Confirm POS Wi-Fi Password: " WIFI_PSK_CONFIRM
-    echo ""
+    prompt_secret "Confirm POS Wi-Fi Password: " WIFI_PSK_CONFIRM
     [[ "$WIFI_PSK" == "$WIFI_PSK_CONFIRM" ]] && break
     echo "Passwords do not match. Please try again."
 done
 
 while true; do
-    read -rsp "Root Password (min. 8 chars, also used for Fallback AP WPA2): " ROOT_PW
-    echo ""
+    prompt_secret "Root Password (min. 8 chars, also used for Fallback AP WPA2): " ROOT_PW
     if [[ ${#ROOT_PW} -lt 8 ]]; then
         echo "Too short: WPA2 requires at least 8 characters."
         continue
     fi
-    read -rsp "Confirm Root Password: " ROOT_PW_CONFIRM
-    echo ""
+    prompt_secret "Confirm Root Password: " ROOT_PW_CONFIRM
     [[ "$ROOT_PW" == "$ROOT_PW_CONFIRM" ]] && break
     echo "Passwords do not match. Please try again."
 done
 
-read -rp "Hostname [printpi]: " HOSTNAME
+prompt_read "Hostname [printpi]: " HOSTNAME
 HOSTNAME="${HOSTNAME:-printpi}"
 
 # Prevent macOS Spotlight from indexing the SD card (harmless on Linux)
@@ -118,22 +144,20 @@ CACHE_DIR="$TARGET_DIR/cache"
 mkdir -p "$CACHE_DIR"
 
 # ------------------------------------------------------------------------------
-# 4. Download Offline Alpine aarch64 Packages
+# 4. Download Offline Alpine aarch64 Packages (with Recursive Dependency Resolution)
 # ------------------------------------------------------------------------------
 echo "Downloading offline aarch64 packages to $CACHE_DIR ..."
 BASE_URL="https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64"
 curl -fsSL "$BASE_URL/APKINDEX.tar.gz" -o "$CACHE_DIR/APKINDEX.tar.gz"
 
 PKGS=$(python3 - "$CACHE_DIR/APKINDEX.tar.gz" << 'PY'
-import sys, tarfile
+import sys, tarfile, re
 
-wanted = {
-    "socat", "readline", "ncurses-libs", "ncurses-terminfo-base",
-    "libncursesw", "libformw", "libmenuw", "libpanelw", "openssl"
-}
-found = {}
 with tarfile.open(sys.argv[1], "r:gz") as tf:
     data = tf.extractfile("APKINDEX").read().decode("utf-8", errors="ignore")
+
+packages = {}
+provides = {}
 
 for block in data.strip().split("\n\n"):
     meta = {}
@@ -142,11 +166,32 @@ for block in data.strip().split("\n\n"):
             k, v = line.split(":", 1)
             meta[k] = v
     pkg = meta.get("P")
-    if pkg in wanted and pkg not in found:
-        found[pkg] = f"{pkg}-{meta['V']}.apk"
+    if not pkg:
+        continue
+    packages[pkg] = meta
+    provides.setdefault(pkg, pkg)
+    for p in meta.get("p", "").split():
+        pname = re.split(r"[=<>~]", p, 1)[0]
+        provides.setdefault(pname, pkg)
 
-for fname in found.values():
-    print(fname)
+# Resolve socat + all its transitive dependencies automatically from APKINDEX
+queue = ["socat"]
+resolved = set()
+while queue:
+    cur = queue.pop(0)
+    real_pkg = provides.get(cur)
+    if not real_pkg or real_pkg in resolved or real_pkg not in packages:
+        continue
+    resolved.add(real_pkg)
+    for dep in packages[real_pkg].get("D", "").split():
+        if dep.startswith("!"):
+            continue
+        dname = re.split(r"[=<>~]", dep, 1)[0]
+        if dname not in resolved:
+            queue.append(dname)
+
+for pkg in sorted(resolved):
+    print(f"{pkg}-{packages[pkg]['V']}.apk")
 PY
 )
 
@@ -394,23 +439,14 @@ write_wifi_script() {
     STATIC_IP="$2"
     GATEWAY="$3"
 
-    if [ "$MODE" = "DHCP" ]; then
-        NET_BLOCK='    udhcpc -i wlan0 -n -q -t 10'
-    else
-        NET_BLOCK="    ip addr flush dev wlan0
-    ip addr add \"$STATIC_IP\" dev wlan0
-    ip route replace default via \"$GATEWAY\" dev wlan0
-    printf \"nameserver %s\\n\" \"$GATEWAY\" > /etc/resolv.conf"
-    fi
-
-    cat << INNER > "$WIFI_SCRIPT"
+    cat << 'INNER_HEAD' > "$WIFI_SCRIPT"
 #!/bin/sh
 set -e
 
 w=0
-while [ ! -d /sys/class/net/wlan0 ] && [ "\$w" -lt 15 ]; do
+while [ ! -d /sys/class/net/wlan0 ] && [ "$w" -lt 15 ]; do
     sleep 1
-    w=\$((w + 1))
+    w=$((w + 1))
 done
 
 ip link set wlan0 up
@@ -420,19 +456,36 @@ rm -f /var/run/wpa_supplicant/wlan0
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/client.conf
 i=0
 CONNECTED=0
-while [ "\$i" -lt 20 ]; do
+while [ "$i" -lt 20 ]; do
     if wpa_cli -i wlan0 status 2>/dev/null | grep -q "wpa_state=COMPLETED"; then
         CONNECTED=1
         break
     fi
     sleep 1
-    i=\$((i + 1))
+    i=$((i + 1))
 done
 
-if [ "\$CONNECTED" -eq 1 ]; then
-$NET_BLOCK
+if [ "$CONNECTED" -eq 1 ]; then
+INNER_HEAD
+
+    if [ "$MODE" = "DHCP" ]; then
+        cat << 'INNER_DHCP' >> "$WIFI_SCRIPT"
+    udhcpc -i wlan0 -n -q -t 10
     exit 0
 fi
+INNER_DHCP
+    else
+        cat << INNER_STATIC >> "$WIFI_SCRIPT"
+    ip addr flush dev wlan0
+    ip addr add "$STATIC_IP" dev wlan0
+    ip route replace default via "$GATEWAY" dev wlan0
+    printf 'nameserver %s\n' "$GATEWAY" > /etc/resolv.conf
+    exit 0
+fi
+INNER_STATIC
+    fi
+
+    cat << 'INNER_TAIL' >> "$WIFI_SCRIPT"
 
 killall wpa_supplicant 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
@@ -441,7 +494,7 @@ ip addr add 192.168.4.1/24 dev wlan0
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ap.conf
 touch /var/lib/misc/udhcpd.leases
 udhcpd /etc/udhcpd.conf
-INNER
+INNER_TAIL
     chmod +x "$WIFI_SCRIPT"
 }
 
@@ -542,7 +595,7 @@ draw_ui() {
     printf "${C_RESET}"
     printf "  ${C_BOLD}[1]${C_RESET} Set Static IP Address (IPv4/CIDR + Gateway/DNS)\n"
     printf "  ${C_BOLD}[2]${C_RESET} Switch to DHCP (Automatic IP)\n"
-    printf "  ${C_BOLD}[3]${C_RESET} Print Current Status Receipt\n"
+    printf "  ${C_BOLD}[3]${C_RESET} Print Current Status Receipt / Label\n"
     printf "  ${C_BOLD}[0]${C_RESET} Exit\n"
     printf "${C_CYAN}"
     printf "+----------------------------------------------------------+\n"
@@ -568,7 +621,7 @@ main() {
                 ;;
             3)
                 if [ -x /etc/init.d/rawprint ]; then
-                    printf "\n${C_CYAN}[*] Restarting rawprint to trigger status receipt...${C_RESET}\n"
+                    printf "\n${C_CYAN}[*] Restarting rawprint to trigger status output...${C_RESET}\n"
                     rc-service rawprint restart
                 else
                     printf "\n${C_RED}Service /etc/init.d/rawprint not found.${C_RESET}\n"
@@ -634,6 +687,15 @@ CONF
     printf "${C_GREEN}[✓] Configuration saved on %s.${C_RESET}\n" "$BOOT_DEV"
 }
 
+get_usb_vid() {
+    if [ -c /dev/usb/lp0 ]; then
+        USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
+        cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000"
+    else
+        echo "0000"
+    fi
+}
+
 get_usb_info() {
     if [ -c /dev/usb/lp0 ]; then
         USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
@@ -646,58 +708,80 @@ get_usb_info() {
     fi
 }
 
-get_resolved_emul() {
+resolve_effective_mode() {
     case "$PRINTER_MODE" in
-        STAR)   echo "Star Line Mode (forced, Cut: ESC d 3)" ;;
-        ESCPOS) echo "ESC/POS Mode (forced, Cut: GS V A 3)" ;;
+        STAR|ESCPOS|ZPL|EPL) echo "$PRINTER_MODE" ;;
         *)
-            USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
-            VID=$(cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000")
-            if [ "$VID" = "0519" ]; then
-                echo "Star Line Mode (auto via VID 0519)"
-            else
-                echo "ESC/POS Mode (auto default)"
-            fi
+            VID=$(get_usb_vid)
+            case "$VID" in
+                0519) echo "STAR" ;;
+                0a5f) echo "ZPL" ;;
+                *)    echo "ESCPOS" ;;
+            esac
             ;;
     esac
 }
 
-print_test_cut() {
+get_resolved_desc() {
+    EFF=$(resolve_effective_mode)
+    if [ "$PRINTER_MODE" = "AUTO" ]; then
+        SRC="auto via USB VID"
+    else
+        SRC="forced"
+    fi
+    case "$EFF" in
+        STAR)   echo "Star Line Mode ($SRC, Cut: ESC d 3)" ;;
+        ZPL)    echo "Zebra ZPL Label ($SRC, ^XA..^XZ)" ;;
+        EPL)    echo "Zebra EPL2 Label ($SRC, N/A/P1)" ;;
+        *)      echo "ESC/POS Receipt ($SRC, Cut: GS V A 3)" ;;
+    esac
+}
+
+print_test_output() {
     if [ ! -c /dev/usb/lp0 ]; then
         printf "\n${C_RED}Error: /dev/usb/lp0 not found. Is the printer connected and powered on?${C_RESET}\n"
         return
     fi
     ln -sf /dev/usb/lp0 /dev/bondrucker
-    RESOLVED=$(get_resolved_emul)
-    case "$PRINTER_MODE" in
-        STAR)   CUT_SEQ="\x1b\x64\x03" ;;
-        ESCPOS) CUT_SEQ="\x1d\x56\x41\x03" ;;
+    EFF=$(resolve_effective_mode)
+    HOST=$(hostname)
+    IP_ADDR=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
+
+    printf "\n${C_CYAN}[*] Sending %s test output to /dev/bondrucker...${C_RESET}\n" "$EFF"
+    case "$EFF" in
+        ZPL)
+            printf "^XA\n^CI28\n^FO30,30^A0N,30,30^FDPRINTER MODE TEST^FS\n^FO30,68^GB380,2,2^FS\n^FO30,82^A0N,24,24^FDHost: %s^FS\n^FO30,110^A0N,24,24^FDIP:   %s^FS\n^FO30,138^A0N,24,24^FDMode: %s (ZPL)^FS\n^XZ\n" \
+                "$HOST" "${IP_ADDR:-No IP}" "$PRINTER_MODE" > /dev/bondrucker
+            ;;
+        EPL)
+            printf "\nN\nA30,20,0,3,1,1,N,\"PRINTER MODE TEST\"\nLO30,55,380,2\nA30,70,0,2,1,1,N,\"Host: %s\"\nA30,95,0,2,1,1,N,\"IP:   %s\"\nA30,120,0,2,1,1,N,\"Mode: %s (EPL)\"\nP1\n" \
+                "$HOST" "${IP_ADDR:-No IP}" "$PRINTER_MODE" > /dev/bondrucker
+            ;;
+        STAR)
+            printf "\x1b\x40\n==============================\n" > /dev/bondrucker
+            printf "  PRINTER MODE TEST\n" >> /dev/bondrucker
+            printf "==============================\n" >> /dev/bondrucker
+            printf "Setting : %s\n" "$PRINTER_MODE" >> /dev/bondrucker
+            printf "Active  : Star Line Mode\n" >> /dev/bondrucker
+            printf "==============================\n\n\n\n\x1b\x64\x03" >> /dev/bondrucker
+            ;;
         *)
-            USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
-            VID=$(cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000")
-            if [ "$VID" = "0519" ]; then
-                CUT_SEQ="\x1b\x64\x03"
-            else
-                CUT_SEQ="\x1d\x56\x41\x03"
-            fi
+            printf "\x1b\x40\n==============================\n" > /dev/bondrucker
+            printf "  PRINTER MODE TEST\n" >> /dev/bondrucker
+            printf "==============================\n" >> /dev/bondrucker
+            printf "Setting : %s\n" "$PRINTER_MODE" >> /dev/bondrucker
+            printf "Active  : ESC/POS Mode\n" >> /dev/bondrucker
+            printf "==============================\n\n\n\n\x1d\x56\x41\x03" >> /dev/bondrucker
             ;;
     esac
-
-    printf "\n${C_CYAN}[*] Sending test receipt & cutter sequence...${C_RESET}\n"
-    printf "\x1b\x40\n==============================\n" > /dev/bondrucker
-    printf "  PRINTER MODE TEST\n" >> /dev/bondrucker
-    printf "==============================\n" >> /dev/bondrucker
-    printf "Setting : %s\n" "$PRINTER_MODE" >> /dev/bondrucker
-    printf "Active  : %s\n" "$RESOLVED" >> /dev/bondrucker
-    printf "==============================\n\n\n\n%b" "$CUT_SEQ" >> /dev/bondrucker
-    printf "${C_GREEN}[✓] Test receipt sent.${C_RESET}\n"
+    printf "${C_GREEN}[✓] Test print sent.${C_RESET}\n"
 }
 
 draw_ui() {
     clear 2>/dev/null || true
     load_conf
     USB_STR=$(get_usb_info)
-    RESOLVED=$(get_resolved_emul)
+    RESOLVED=$(get_resolved_desc)
     if [ "$STATUS_RECEIPT" = "1" ]; then
         RECEIPT_STR="${C_GREEN}${C_BOLD}ENABLED${C_RESET} (prints on boot/restart)"
     else
@@ -711,21 +795,23 @@ draw_ui() {
     printf "${C_RESET}"
     printf "  Detected USB  : ${C_BOLD}%s${C_RESET}\n" "$USB_STR"
     printf "  Config Mode   : ${C_GREEN}${C_BOLD}%s${C_RESET}\n" "$PRINTER_MODE"
-    printf "  Effective Cut : %s\n" "$RESOLVED"
-    printf "  Status Receipt: %b\n" "$RECEIPT_STR"
+    printf "  Effective Out : %s\n" "$RESOLVED"
+    printf "  Status Print  : %b\n" "$RECEIPT_STR"
     printf "${C_CYAN}"
     printf "+----------------------------------------------------------+\n"
     printf "${C_RESET}"
-    printf "  ${C_BOLD}[1]${C_RESET} Auto-Detect by USB Vendor ID (Default)\n"
+    printf "  ${C_BOLD}[1]${C_RESET} Auto-Detect by USB VID (0519=Star, 0a5f=ZPL, else ESC/POS)\n"
     printf "  ${C_BOLD}[2]${C_RESET} Force Star Line Mode  (Software Cut: ESC d 3)\n"
     printf "  ${C_BOLD}[3]${C_RESET} Force ESC/POS Mode    (Software Cut: GS V A 3)\n"
-    printf "  ${C_BOLD}[4]${C_RESET} Toggle Boot Status Receipt (ON / OFF)\n"
-    printf "  ${C_BOLD}[5]${C_RESET} Print Test Receipt & Cut Now\n"
+    printf "  ${C_BOLD}[4]${C_RESET} Force ZPL Mode        (Zebra Programming Language)\n"
+    printf "  ${C_BOLD}[5]${C_RESET} Force EPL Mode        (Eltron Programming Language 2)\n"
+    printf "  ${C_BOLD}[6]${C_RESET} Toggle Boot Status Receipt / Label (ON / OFF)\n"
+    printf "  ${C_BOLD}[7]${C_RESET} Print Test Receipt / Label Now\n"
     printf "  ${C_BOLD}[0]${C_RESET} Exit\n"
     printf "${C_CYAN}"
     printf "+----------------------------------------------------------+\n"
     printf "${C_RESET}"
-    printf "Select an option [0-5]: "
+    printf "Select an option [0-7]: "
 }
 
 main() {
@@ -757,6 +843,20 @@ main() {
                 ;;
             4)
                 load_conf
+                PRINTER_MODE="ZPL"
+                save_conf
+                printf "\nPress Enter to return to menu..."
+                read -r _
+                ;;
+            5)
+                load_conf
+                PRINTER_MODE="EPL"
+                save_conf
+                printf "\nPress Enter to return to menu..."
+                read -r _
+                ;;
+            6)
+                load_conf
                 if [ "$STATUS_RECEIPT" = "1" ]; then
                     STATUS_RECEIPT="0"
                 else
@@ -766,9 +866,9 @@ main() {
                 printf "\nPress Enter to return to menu..."
                 read -r _
                 ;;
-            5)
+            7)
                 load_conf
-                print_test_cut
+                print_test_output
                 printf "\nPress Enter to return to menu..."
                 read -r _
                 ;;
@@ -795,7 +895,7 @@ PasswordAuthentication yes
 Subsystem sftp /usr/lib/ssh/sftp-server
 EOF
 
-# Raw-Print Service (Port 9100 via socat + Configurable Star/ESC-POS Cut Receipt)
+# Raw-Print Service (Port 9100 via socat + Auto/Forced Star, ESC/POS, ZPL, EPL Status Output)
 cat << 'EOF' > "$WORKDIR/etc/init.d/rawprint"
 #!/sbin/openrc-run
 name="rawprint"
@@ -837,33 +937,65 @@ start_pre() {
 
     case "$PRINTER_MODE" in
         STAR)
-            CUT_SEQ="\x1b\x64\x03"
+            EFF_LANG="STAR"
             EMUL="Star Line [forced]"
             ;;
         ESCPOS)
-            CUT_SEQ="\x1d\x56\x41\x03"
+            EFF_LANG="ESCPOS"
             EMUL="ESC/POS [forced]"
             ;;
+        ZPL)
+            EFF_LANG="ZPL"
+            EMUL="ZPL [forced]"
+            ;;
+        EPL)
+            EFF_LANG="EPL"
+            EMUL="EPL2 [forced]"
+            ;;
         *)
-            if [ "$VENDOR_ID" = "0519" ]; then
-                CUT_SEQ="\x1b\x64\x03"
-                EMUL="Star Line [auto]"
-            else
-                CUT_SEQ="\x1d\x56\x41\x03"
-                EMUL="ESC/POS [auto]"
-            fi
+            case "$VENDOR_ID" in
+                0519)
+                    EFF_LANG="STAR"
+                    EMUL="Star Line [auto]"
+                    ;;
+                0a5f)
+                    EFF_LANG="ZPL"
+                    EMUL="ZPL [auto]"
+                    ;;
+                *)
+                    EFF_LANG="ESCPOS"
+                    EMUL="ESC/POS [auto]"
+                    ;;
+            esac
             ;;
     esac
 
-    printf "\x1b\x40\n==============================\n" > /dev/bondrucker
-    printf "  PRINTSERVER READY\n" >> /dev/bondrucker
-    printf "==============================\n" >> /dev/bondrucker
-    printf "Host: %s\n" "$HOST" >> /dev/bondrucker
-    printf "Net:  %s\n" "$MODE" >> /dev/bondrucker
-    printf "IP:   %s\n" "${IP_ADDR:-No IP}" >> /dev/bondrucker
-    printf "Port: 9100 (%s)\n" "$EMUL" >> /dev/bondrucker
-    printf "USB:  %s:%s\n" "$VENDOR_ID" "$PRODUCT_ID" >> /dev/bondrucker
-    printf "==============================\n\n\n\n%b" "$CUT_SEQ" >> /dev/bondrucker
+    case "$EFF_LANG" in
+        ZPL)
+            printf "^XA\n^CI28\n^FO30,25^A0N,30,30^FDPRINTSERVER READY^FS\n^FO30,62^GB380,2,2^FS\n^FO30,76^A0N,22,22^FDHost: %s^FS\n^FO30,104^A0N,22,22^FDNet:  %s^FS\n^FO30,132^A0N,22,22^FDIP:   %s^FS\n^FO30,160^A0N,22,22^FDPort: 9100 (%s)^FS\n^FO30,188^A0N,22,22^FDUSB:  %s:%s^FS\n^XZ\n" \
+                "$HOST" "$MODE" "${IP_ADDR:-No IP}" "$EMUL" "$VENDOR_ID" "$PRODUCT_ID" > /dev/bondrucker
+            ;;
+        EPL)
+            printf "\nN\nA30,20,0,3,1,1,N,\"PRINTSERVER READY\"\nLO30,55,380,2\nA30,70,0,2,1,1,N,\"Host: %s\"\nA30,95,0,2,1,1,N,\"Net:  %s\"\nA30,120,0,2,1,1,N,\"IP:   %s\"\nA30,145,0,2,1,1,N,\"Port: 9100 (%s)\"\nA30,170,0,2,1,1,N,\"USB:  %s:%s\"\nP1\n" \
+                "$HOST" "$MODE" "${IP_ADDR:-No IP}" "$EMUL" "$VENDOR_ID" "$PRODUCT_ID" > /dev/bondrucker
+            ;;
+        *)
+            if [ "$EFF_LANG" = "STAR" ]; then
+                CUT_SEQ="\x1b\x64\x03"
+            else
+                CUT_SEQ="\x1d\x56\x41\x03"
+            fi
+            printf "\x1b\x40\n==============================\n" > /dev/bondrucker
+            printf "  PRINTSERVER READY\n" >> /dev/bondrucker
+            printf "==============================\n" >> /dev/bondrucker
+            printf "Host: %s\n" "$HOST" >> /dev/bondrucker
+            printf "Net:  %s\n" "$MODE" >> /dev/bondrucker
+            printf "IP:   %s\n" "${IP_ADDR:-No IP}" >> /dev/bondrucker
+            printf "Port: 9100 (%s)\n" "$EMUL" >> /dev/bondrucker
+            printf "USB:  %s:%s\n" "$VENDOR_ID" "$PRODUCT_ID" >> /dev/bondrucker
+            printf "==============================\n\n\n\n%b" "$CUT_SEQ" >> /dev/bondrucker
+            ;;
+    esac
 }
 EOF
 chmod +x "$WORKDIR/etc/init.d/rawprint"
