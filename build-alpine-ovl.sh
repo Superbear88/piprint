@@ -1,52 +1,126 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== Alpine Printserver Builder (100% Offline + DHCP + set-static-ip.sh + socat + Fallback-AP) ==="
+echo "=== Alpine Headless Printserver Builder (Linux & macOS | 100% Offline) ==="
 
+# ------------------------------------------------------------------------------
+# 1. Interactive Target / SD Card Selection (Linux & macOS)
+# ------------------------------------------------------------------------------
+CANDIDATES=()
+for base in /Volumes /media /run/media /mnt; do
+    if [[ -d "$base" ]]; then
+        for d in "$base"/* "$base"/*/*; do
+            if [[ -d "$d" && -w "$d" && "$d" != "/Volumes/Macintosh HD" ]]; then
+                CANDIDATES+=("$d")
+            fi
+        done
+    fi
+done
+
+echo ""
+echo "Select target directory (SD card boot partition):"
+echo "  [0] Current directory ($(pwd))"
+idx=1
+for c in "${CANDIDATES[@]}"; do
+    echo "  [$idx] $c"
+    idx=$((idx + 1))
+done
+echo "  [c] Enter custom path"
+
+TARGET_DIR=""
+while [[ -z "$TARGET_DIR" ]]; do
+    read -rp "Target selection [0]: " CHOICE
+    CHOICE="${CHOICE:-0}"
+    if [[ "$CHOICE" == "0" ]]; then
+        TARGET_DIR="."
+    elif [[ "$CHOICE" == "c" || "$CHOICE" == "C" ]]; then
+        read -rp "Custom path: " CUSTOM_PATH
+        if [[ -d "$CUSTOM_PATH" && -w "$CUSTOM_PATH" ]]; then
+            TARGET_DIR="$CUSTOM_PATH"
+        else
+            echo "Directory does not exist or is not writable."
+        fi
+    elif [[ "$CHOICE" =~ ^[0-9]+$ ]] && (( CHOICE >= 1 && CHOICE <= ${#CANDIDATES[@]} )); then
+        TARGET_DIR="${CANDIDATES[$((CHOICE - 1))]}"
+    else
+        echo "Invalid selection."
+    fi
+done
+
+echo "Using target: $TARGET_DIR"
+echo ""
+
+# ------------------------------------------------------------------------------
+# 2. Optional: Download & Extract Alpine Linux RPi Base Image to SD Card
+# ------------------------------------------------------------------------------
+if [[ ! -f "$TARGET_DIR/boot/vmlinuz-rpi" ]]; then
+    read -rp "Alpine Linux base files not found on $TARGET_DIR. Download & extract latest RPi aarch64 release? [Y/n]: " DL_BASE
+    DL_BASE="${DL_BASE:-Y}"
+    if [[ "$DL_BASE" =~ ^[YyJj]$ ]]; then
+        RPI_REL_URL="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64"
+        echo "Fetching latest Alpine RPi aarch64 release filename..."
+        RPI_TARBALL=$(curl -fsSL "$RPI_REL_URL/latest-releases.yaml" | awk '/file: alpine-rpi-.*-aarch64\.tar\.gz/ {print $2; exit}')
+        if [[ -z "$RPI_TARBALL" ]]; then
+            echo "Error: Could not resolve latest Alpine RPi tarball from $RPI_REL_URL/latest-releases.yaml"
+            exit 1
+        fi
+        echo "Downloading $RPI_TARBALL ..."
+        TMP_RPI=$(mktemp)
+        curl -fL --progress-bar "$RPI_REL_URL/$RPI_TARBALL" -o "$TMP_RPI"
+        echo "Extracting Alpine base system to $TARGET_DIR ..."
+        tar --no-same-owner --no-same-permissions -xzf "$TMP_RPI" -C "$TARGET_DIR"
+        rm -f "$TMP_RPI"
+        echo "Alpine base system extracted."
+        echo ""
+    fi
+fi
+
+# ------------------------------------------------------------------------------
+# 3. Wi-Fi & Credentials Setup
+# ------------------------------------------------------------------------------
 while [[ -z "${WIFI_SSID:-}" ]]; do
-    read -rp "Kassen-WLAN SSID: " WIFI_SSID
+    read -rp "POS Wi-Fi SSID: " WIFI_SSID
 done
 
 while true; do
-    read -rsp "Kassen-WLAN Passwort: " WIFI_PSK
+    read -rsp "POS Wi-Fi Password: " WIFI_PSK
     echo ""
     [[ -z "$WIFI_PSK" ]] && continue
-    read -rsp "Kassen-WLAN Passwort wiederholen: " WIFI_PSK_CONFIRM
+    read -rsp "Confirm POS Wi-Fi Password: " WIFI_PSK_CONFIRM
     echo ""
     [[ "$WIFI_PSK" == "$WIFI_PSK_CONFIRM" ]] && break
-    echo "Passwörter stimmen nicht überein – bitte erneut eingeben."
+    echo "Passwords do not match. Please try again."
 done
 
 while true; do
-    read -rsp "Root-Passwort (min. 8 Zeichen für Fallback-AP): " ROOT_PW
+    read -rsp "Root Password (min. 8 chars, also used for Fallback AP WPA2): " ROOT_PW
     echo ""
     if [[ ${#ROOT_PW} -lt 8 ]]; then
-        echo "Zu kurz: WPA2 für den Fallback-AP erfordert mindestens 8 Zeichen."
+        echo "Too short: WPA2 requires at least 8 characters."
         continue
     fi
-    read -rsp "Root-Passwort wiederholen: " ROOT_PW_CONFIRM
+    read -rsp "Confirm Root Password: " ROOT_PW_CONFIRM
     echo ""
     [[ "$ROOT_PW" == "$ROOT_PW_CONFIRM" ]] && break
-    echo "Passwörter stimmen nicht überein – bitte erneut eingeben."
+    echo "Passwords do not match. Please try again."
 done
 
 read -rp "Hostname [printpi]: " HOSTNAME
 HOSTNAME="${HOSTNAME:-printpi}"
 
-# Zielpfad auf SD-Karte erkennen (sonst lokales Verzeichnis)
-TARGET_DIR="."
-for d in /Volumes/PIBOOT /Volumes/BOOT /Volumes/NO\ NAME /media/*/BOOT /mnt; do
-    [[ -d "$d" && -w "$d" ]] && TARGET_DIR="$d" && break
-done
-
-# macOS Spotlight-Indizierung auf der SD-Karte unterbinden
-touch "$TARGET_DIR/.metadata_never_index" 2>/dev/null || true
+# Prevent macOS Spotlight from indexing the SD card (harmless on Linux)
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    touch "$TARGET_DIR/.metadata_never_index" 2>/dev/null || true
+fi
 
 OUT_FILE="$TARGET_DIR/headless.apkovl.tar.gz"
 CACHE_DIR="$TARGET_DIR/cache"
 mkdir -p "$CACHE_DIR"
 
-echo "Lade Offline-Pakete für aarch64 nach $CACHE_DIR ..."
+# ------------------------------------------------------------------------------
+# 4. Download Offline Alpine aarch64 Packages
+# ------------------------------------------------------------------------------
+echo "Downloading offline aarch64 packages to $CACHE_DIR ..."
 BASE_URL="https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64"
 curl -fsSL "$BASE_URL/APKINDEX.tar.gz" -o "$CACHE_DIR/APKINDEX.tar.gz"
 
@@ -81,6 +155,9 @@ for pkg_file in $PKGS; do
     curl -fsSL "$BASE_URL/$pkg_file" -o "$CACHE_DIR/$pkg_file"
 done
 
+# ------------------------------------------------------------------------------
+# 5. Assemble Overlay Filesystem
+# ------------------------------------------------------------------------------
 WORKDIR=$(mktemp -d)
 trap 'rm -rf "$WORKDIR"' EXIT
 
@@ -90,25 +167,31 @@ mkdir -p "$WORKDIR/etc/apk" \
          "$WORKDIR/etc/ssh" \
          "$WORKDIR/etc/lbu" \
          "$WORKDIR/etc/init.d" \
+         "$WORKDIR/etc/crontabs" \
          "$WORKDIR/etc/runlevels/sysinit" \
          "$WORKDIR/etc/runlevels/boot" \
          "$WORKDIR/etc/runlevels/default" \
          "$WORKDIR/root"
 
-# 1. Hostname & Zeitzone
+# Hostname & Timezone
 echo "$HOSTNAME" > "$WORKDIR/etc/hostname"
 ln -sf /usr/share/zoneinfo/Europe/Vienna "$WORKDIR/etc/localtime"
 
-# 2. LBU Zielmedium auf SD-Karte festlegen
+# LBU Persistence Target
 cat << 'EOF' > "$WORKDIR/etc/lbu/lbu.conf"
 LBU_MEDIA=mmcblk0p1
 EOF
 
-# 3. Initiales Root-Passwort für Erstboot hinterlegen
+# Hardware Watchdog Kernel Module (Raspberry Pi bcm2835_wdt)
+cat << 'EOF' > "$WORKDIR/etc/modules"
+bcm2835_wdt
+EOF
+
+# Initial Root Password for First Boot
 printf 'root:%s\n' "$ROOT_PW" > "$WORKDIR/root/.init_pw"
 chmod 600 "$WORKDIR/root/.init_pw"
 
-# 4. Repositories & Pakete
+# APK Repositories & World
 cat << 'EOF' > "$WORKDIR/etc/apk/repositories"
 https://dl-cdn.alpinelinux.org/alpine/latest-stable/main
 https://dl-cdn.alpinelinux.org/alpine/latest-stable/community
@@ -121,7 +204,7 @@ wpa_supplicant
 socat
 EOF
 
-# 5. Netzwerk direkt über /etc/network/interfaces steuern
+# Network Interface & WPA Supplicant Configs
 cat << 'EOF' > "$WORKDIR/etc/network/interfaces"
 auto lo
 iface lo inet loopback
@@ -165,7 +248,7 @@ option router 192.168.4.1
 option lease 86400
 EOF
 
-# 6. WLAN-Manager-Skript (Standard: DHCP im Kassen-WLAN, sonst Fallback-AP 192.168.4.1)
+# Wi-Fi Manager Script (Default: DHCP, Fallback: 192.168.4.1 AP)
 cat << 'EOF' > "$WORKDIR/root/wifi-fallback.sh"
 #!/bin/sh
 set -e
@@ -207,23 +290,113 @@ udhcpd /etc/udhcpd.conf
 EOF
 chmod +x "$WORKDIR/root/wifi-fallback.sh"
 
-# 7. Hilfsskript am Pi zum nachträglichen Umstellen auf statische IP (/root/set-static-ip.sh)
-cat << 'EOF' > "$WORKDIR/root/set-static-ip.sh"
+# USB Printer Hotplug Handler (Triggered by mdev on power-cycle or reconnect)
+cat << 'EOF' > "$WORKDIR/root/printer-hotplug.sh"
+#!/bin/sh
+case "$ACTION" in
+    add)
+        ln -sf /dev/usb/lp0 /dev/bondrucker
+        if [ -x /etc/init.d/rawprint ]; then
+            rc-service rawprint restart >/dev/null 2>&1 || true
+        fi
+        ;;
+    remove)
+        rm -f /dev/bondrucker
+        if [ -x /etc/init.d/rawprint ]; then
+            rc-service rawprint stop >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+EOF
+chmod +x "$WORKDIR/root/printer-hotplug.sh"
+
+# 1-Minute Process & Wi-Fi Watchdog (/root/print-watchdog.sh)
+cat << 'EOF' > "$WORKDIR/root/print-watchdog.sh"
+#!/bin/sh
+# 1. Verify Wi-Fi association (skip if running in Fallback AP mode)
+if ! ip -4 -o addr show wlan0 2>/dev/null | grep -q "192.168.4.1"; then
+    if ! wpa_cli -i wlan0 status 2>/dev/null | grep -q "wpa_state=COMPLETED"; then
+        /root/wifi-fallback.sh >/dev/null 2>&1 || true
+    fi
+fi
+
+# 2. Verify USB printer device node & rawprint TCP listener on port 9100
+if [ -c /dev/usb/lp0 ]; then
+    [ -L /dev/bondrucker ] || ln -sf /dev/usb/lp0 /dev/bondrucker
+    if ! rc-service rawprint status >/dev/null 2>&1 || ! netstat -tuln 2>/dev/null | grep -q ":9100 "; then
+        rc-service rawprint restart >/dev/null 2>&1 || true
+    fi
+fi
+EOF
+chmod +x "$WORKDIR/root/print-watchdog.sh"
+
+cat << 'EOF' > "$WORKDIR/etc/crontabs/root"
+* * * * * /root/print-watchdog.sh
+EOF
+
+# Interactive Network TUI (/root/set-ip.sh)
+cat << 'EOF' > "$WORKDIR/root/set-ip.sh"
 #!/bin/sh
 set -e
 
-echo "=== Statische IP für Kassen-WLAN setzen ==="
-printf "Statische IP inkl. Prefix [10.0.0.135/24]: "
-read STATIC_IP
-STATIC_IP="${STATIC_IP:-10.0.0.135/24}"
+WIFI_SCRIPT="/root/wifi-fallback.sh"
+BOOT_DEV="/media/mmcblk0p1"
 
-printf "Gateway & DNS [10.0.0.138]: "
-read GATEWAY
-GATEWAY="${GATEWAY:-10.0.0.138}"
+C_RESET='\033[0m'
+C_BOLD='\033[1m'
+C_CYAN='\033[36m'
+C_GREEN='\033[32m'
+C_YELLOW='\033[33m'
+C_RED='\033[31m'
 
-mount -o remount,rw /media/mmcblk0p1 2>/dev/null || true
+require_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        printf "${C_RED}Error: This script must be run as root.${C_RESET}\n"
+        exit 1
+    fi
+}
 
-cat << INNER > /root/wifi-fallback.sh
+get_current_mode() {
+    if [ -f "$WIFI_SCRIPT" ] && grep -q "udhcpc" "$WIFI_SCRIPT"; then
+        echo "DHCP"
+    elif [ -f "$WIFI_SCRIPT" ] && grep -q "ip route replace default" "$WIFI_SCRIPT"; then
+        echo "STATIC"
+    else
+        echo "UNKNOWN"
+    fi
+}
+
+get_current_ip() {
+    ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | head -n1
+}
+
+get_current_gw() {
+    ip route 2>/dev/null | awk '/^default/ {print $3; exit}'
+}
+
+validate_cidr() {
+    echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$'
+}
+
+validate_ip() {
+    echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+}
+
+write_wifi_script() {
+    MODE="$1"
+    STATIC_IP="$2"
+    GATEWAY="$3"
+
+    if [ "$MODE" = "DHCP" ]; then
+        NET_BLOCK='    udhcpc -i wlan0 -n -q -t 10'
+    else
+        NET_BLOCK="    ip addr flush dev wlan0
+    ip addr add \"$STATIC_IP\" dev wlan0
+    ip route replace default via \"$GATEWAY\" dev wlan0
+    printf \"nameserver %s\\n\" \"$GATEWAY\" > /etc/resolv.conf"
+    fi
+
+    cat << INNER > "$WIFI_SCRIPT"
 #!/bin/sh
 set -e
 
@@ -250,10 +423,7 @@ while [ "\$i" -lt 20 ]; do
 done
 
 if [ "\$CONNECTED" -eq 1 ]; then
-    ip addr flush dev wlan0
-    ip addr add "$STATIC_IP" dev wlan0
-    ip route replace default via "$GATEWAY" dev wlan0
-    printf "nameserver %s\n" "$GATEWAY" > /etc/resolv.conf
+$NET_BLOCK
     exit 0
 fi
 
@@ -265,33 +435,164 @@ wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ap.conf
 touch /var/lib/misc/udhcpd.leases
 udhcpd /etc/udhcpd.conf
 INNER
-chmod +x /root/wifi-fallback.sh
+    chmod +x "$WIFI_SCRIPT"
+}
 
-lbu include /root
-lbu commit -d mmcblk0p1
-sync
-mount -o remount,ro /media/mmcblk0p1 2>/dev/null || true
+commit_overlay() {
+    printf "\n${C_CYAN}[*] Saving configuration to SD card (lbu commit)...${C_RESET}\n"
+    mount -o remount,rw "$BOOT_DEV" 2>/dev/null || true
+    lbu include /root
+    lbu commit -d mmcblk0p1
+    sync
+    mount -o remount,ro "$BOOT_DEV" 2>/dev/null || true
+    printf "${C_GREEN}[✓] Configuration persisted on %s.${C_RESET}\n" "$BOOT_DEV"
+}
 
-echo "Gespeichert: $STATIC_IP (Gateway/DNS: $GATEWAY)"
-printf "Jetzt direkt übernehmen & Status-Bon drucken? [j/N]: "
-read APPLY
-case "$APPLY" in
-    j|J|y|Y)
-        /root/wifi-fallback.sh
-        rc-service rawprint restart
-        ;;
-esac
+apply_now_prompt() {
+    printf "\n${C_YELLOW}Apply network changes now & print new status receipt? [y/N]: ${C_RESET}"
+    read -r APPLY
+    case "$APPLY" in
+        y|Y|yes|YES)
+            printf "${C_CYAN}[*] Reconfiguring wlan0 (SSH session may disconnect if IP changed)...${C_RESET}\n"
+            "$WIFI_SCRIPT"
+            if [ -x /etc/init.d/rawprint ]; then
+                rc-service rawprint restart
+            fi
+            ;;
+        *)
+            printf "${C_YELLOW}[!] Changes saved. They will take effect on the next reboot.${C_RESET}\n"
+            ;;
+    esac
+}
+
+configure_static() {
+    CUR_IP=$(get_current_ip)
+    CUR_GW=$(get_current_gw)
+    DEFAULT_IP="${CUR_IP:-10.0.0.135/24}"
+    DEFAULT_GW="${CUR_GW:-10.0.0.138}"
+
+    printf "\n${C_BOLD}--- Configure Static IP ---${C_RESET}\n"
+    while true; do
+        printf "Static IP with CIDR prefix [${C_CYAN}%s${C_RESET}]: " "$DEFAULT_IP"
+        read -r INPUT_IP
+        INPUT_IP="${INPUT_IP:-$DEFAULT_IP}"
+        if validate_cidr "$INPUT_IP"; then
+            break
+        fi
+        printf "${C_RED}Invalid format. Please use CIDR notation (e.g. 10.0.0.135/24).${C_RESET}\n"
+    done
+
+    while true; do
+        printf "Default Gateway & DNS      [${C_CYAN}%s${C_RESET}]: " "$DEFAULT_GW"
+        read -r INPUT_GW
+        INPUT_GW="${INPUT_GW:-$DEFAULT_GW}"
+        if validate_ip "$INPUT_GW"; then
+            break
+        fi
+        printf "${C_RED}Invalid IPv4 address (e.g. 10.0.0.138).${C_RESET}\n"
+    done
+
+    write_wifi_script "STATIC" "$INPUT_IP" "$INPUT_GW"
+    commit_overlay
+    apply_now_prompt
+}
+
+configure_dhcp() {
+    printf "\n${C_BOLD}--- Switch to DHCP ---${C_RESET}\n"
+    printf "Configure wlan0 to obtain an IP address automatically via DHCP? [y/N]: "
+    read -r CONFIRM
+    case "$CONFIRM" in
+        y|Y|yes|YES)
+            write_wifi_script "DHCP" "" ""
+            commit_overlay
+            apply_now_prompt
+            ;;
+        *)
+            printf "${C_YELLOW}Cancelled.${C_RESET}\n"
+            ;;
+    esac
+}
+
+draw_ui() {
+    clear 2>/dev/null || true
+    MODE=$(get_current_mode)
+    CUR_IP=$(get_current_ip)
+    CUR_GW=$(get_current_gw)
+    HOST=$(hostname)
+
+    printf "${C_CYAN}${C_BOLD}"
+    printf "+----------------------------------------------------------+\n"
+    printf "|         ALPINE PRINTSERVER - NETWORK MANAGER             |\n"
+    printf "+----------------------------------------------------------+\n"
+    printf "${C_RESET}"
+    printf "  Hostname    : ${C_BOLD}%s${C_RESET}\n" "$HOST"
+    printf "  Config Mode : ${C_GREEN}${C_BOLD}%s${C_RESET}\n" "$MODE"
+    printf "  Active IP   : ${C_BOLD}%s${C_RESET}\n" "${CUR_IP:-None}"
+    printf "  Gateway     : ${C_BOLD}%s${C_RESET}\n" "${CUR_GW:-None}"
+    printf "  Fallback AP : 192.168.4.1/24 (%s-Setup)\n" "$HOST"
+    printf "${C_CYAN}"
+    printf "+----------------------------------------------------------+\n"
+    printf "${C_RESET}"
+    printf "  ${C_BOLD}[1]${C_RESET} Set Static IP Address (IPv4/CIDR + Gateway/DNS)\n"
+    printf "  ${C_BOLD}[2]${C_RESET} Switch to DHCP (Automatic IP)\n"
+    printf "  ${C_BOLD}[3]${C_RESET} Print Current Status Receipt\n"
+    printf "  ${C_BOLD}[0]${C_RESET} Exit\n"
+    printf "${C_CYAN}"
+    printf "+----------------------------------------------------------+\n"
+    printf "${C_RESET}"
+    printf "Select an option [0-3]: "
+}
+
+main() {
+    require_root
+    while true; do
+        draw_ui
+        read -r CHOICE
+        case "$CHOICE" in
+            1)
+                configure_static
+                printf "\nPress Enter to return to menu..."
+                read -r _
+                ;;
+            2)
+                configure_dhcp
+                printf "\nPress Enter to return to menu..."
+                read -r _
+                ;;
+            3)
+                if [ -x /etc/init.d/rawprint ]; then
+                    printf "\n${C_CYAN}[*] Restarting rawprint to trigger status receipt...${C_RESET}\n"
+                    rc-service rawprint restart
+                else
+                    printf "\n${C_RED}Service /etc/init.d/rawprint not found.${C_RESET}\n"
+                fi
+                printf "\nPress Enter to return to menu..."
+                read -r _
+                ;;
+            0|q|Q)
+                printf "Exiting.\n"
+                exit 0
+                ;;
+            *)
+                printf "${C_RED}Invalid selection.${C_RESET}\n"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
+main "$@"
 EOF
-chmod +x "$WORKDIR/root/set-static-ip.sh"
+chmod +x "$WORKDIR/root/set-ip.sh"
 
-# 8. SSH: Root-Login per Passwort
+# SSH Configuration
 cat << 'EOF' > "$WORKDIR/etc/ssh/sshd_config"
 PermitRootLogin yes
 PasswordAuthentication yes
 Subsystem sftp /usr/lib/ssh/sftp-server
 EOF
 
-# 9. Raw-Print Dienst auf Port 9100 mit socat & Status-Bon bei jedem Start
+# Raw-Print Service (Port 9100 via socat + Auto Star/ESC-POS Cut Receipt)
 cat << 'EOF' > "$WORKDIR/etc/init.d/rawprint"
 #!/sbin/openrc-run
 name="rawprint"
@@ -334,11 +635,11 @@ start_pre() {
     fi
 
     printf "\x1b\x40\n==============================\n" > /dev/bondrucker
-    printf "  PRINTSERVER BEREIT\n" >> /dev/bondrucker
+    printf "  PRINTSERVER READY\n" >> /dev/bondrucker
     printf "==============================\n" >> /dev/bondrucker
     printf "Host: %s\n" "$HOST" >> /dev/bondrucker
-    printf "Netz: %s\n" "$MODE" >> /dev/bondrucker
-    printf "IP:   %s\n" "${IP_ADDR:-Keine IP}" >> /dev/bondrucker
+    printf "Net:  %s\n" "$MODE" >> /dev/bondrucker
+    printf "IP:   %s\n" "${IP_ADDR:-No IP}" >> /dev/bondrucker
     printf "Port: 9100 (%s)\n" "$EMUL" >> /dev/bondrucker
     printf "USB:  %s:%s\n" "$VENDOR_ID" "$PRODUCT_ID" >> /dev/bondrucker
     printf "==============================\n\n\n\n%b" "$CUT_SEQ" >> /dev/bondrucker
@@ -346,7 +647,7 @@ start_pre() {
 EOF
 chmod +x "$WORKDIR/etc/init.d/rawprint"
 
-# 10. Offline-Paketinstallation beim Erststart (/root/setup-printer.sh)
+# Offline Package Setup Script (/root/setup-printer.sh)
 cat << 'EOF' > "$WORKDIR/root/setup-printer.sh"
 #!/bin/sh
 set -e
@@ -359,14 +660,18 @@ ln -s /media/mmcblk0p1/cache /etc/apk/cache
 apk add --no-network --allow-untrusted /media/mmcblk0p1/cache/*.apk
 
 sed -i '/usb\/lp0/d' /etc/mdev.conf 2>/dev/null || true
-echo "usb/lp0 root:lp 660 >bondrucker" >> /etc/mdev.conf
+echo "usb/lp0 root:lp 660 */root/printer-hotplug.sh" >> /etc/mdev.conf
+
+modprobe bcm2835_wdt 2>/dev/null || true
 
 rc-update -u
+rc-service crond start 2>/dev/null || true
+rc-service watchdog start 2>/dev/null || true
 rc-service rawprint start
 EOF
 chmod +x "$WORKDIR/root/setup-printer.sh"
 
-# 11. OpenRC-Dienst für Erststart
+# Firstboot OpenRC Service
 cat << 'EOF' > "$WORKDIR/etc/init.d/firstboot-printer"
 #!/sbin/openrc-run
 depend() {
@@ -387,6 +692,9 @@ start() {
         rm -f /media/mmcblk0p1/headless.apkovl.tar.gz
         lbu include /root
         lbu include /etc/init.d/rawprint
+        lbu include /etc/mdev.conf
+        lbu include /etc/crontabs
+        lbu include /etc/modules
         lbu commit -d mmcblk0p1
         sync
         mount -o remount,ro /media/mmcblk0p1 2>/dev/null || true
@@ -398,15 +706,27 @@ start() {
 EOF
 chmod +x "$WORKDIR/etc/init.d/firstboot-printer"
 
-# 12. Runlevels verknüpfen
+# Runlevel Symlinks
 ln -sf /etc/init.d/modloop "$WORKDIR/etc/runlevels/sysinit/modloop"
 ln -sf /etc/init.d/hwdrivers "$WORKDIR/etc/runlevels/sysinit/hwdrivers"
 ln -sf /etc/init.d/mdev "$WORKDIR/etc/runlevels/sysinit/mdev"
 
 ln -sf /etc/init.d/networking "$WORKDIR/etc/runlevels/boot/networking"
 ln -sf /etc/init.d/sshd "$WORKDIR/etc/runlevels/default/sshd"
+ln -sf /etc/init.d/crond "$WORKDIR/etc/runlevels/default/crond"
+ln -sf /etc/init.d/watchdog "$WORKDIR/etc/runlevels/default/watchdog"
 ln -sf /etc/init.d/firstboot-printer "$WORKDIR/etc/runlevels/default/firstboot-printer"
 ln -sf /etc/init.d/rawprint "$WORKDIR/etc/runlevels/default/rawprint"
 
-(cd "$WORKDIR" && COPYFILE_DISABLE=1 tar --no-xattrs -czf - *) > "$OUT_FILE"
-echo "Fertig erstellt: $OUT_FILE (inkl. Offline-Pakete in $CACHE_DIR)"
+# ------------------------------------------------------------------------------
+# 6. Cross-Platform Archive Creation (Linux & macOS compatible)
+# ------------------------------------------------------------------------------
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    (cd "$WORKDIR" && COPYFILE_DISABLE=1 tar --no-xattrs -czf - *) > "$OUT_FILE"
+else
+    (cd "$WORKDIR" && tar --owner=0 --group=0 -czf - *) > "$OUT_FILE"
+fi
+
+sync 2>/dev/null || true
+echo ""
+echo "Successfully built: $OUT_FILE (including offline packages in $CACHE_DIR)"

@@ -12,6 +12,7 @@ A lightweight, read-only, 100% offline-booting **Alpine Linux (`aarch64`)** prin
   2. **Process & Wi-Fi Watchdog (`crond` + `/root/print-watchdog.sh`):** Runs every minute to verify `wpa_supplicant` connectivity, `/dev/usb/lp0` mapping, and TCP listener availability on port `9100`, automatically recovering any stalled service.
   3. **Hardware Watchdog (`bcm2835_wdt`):** Enables the Raspberry Pi Broadcom hardware watchdog daemon to automatically reboot the appliance in the event of a kernel lockup.
 - **Interactive Terminal UI (`set-ip.sh`):** Built-in zero-dependency POSIX shell TUI to switch `wlan0` between **DHCP** and **Static IP** and persist changes safely via `lbu commit` while keeping the SD card mounted read-only during normal operation.
+- **Automated End-to-End Dry-Run Test (`test-build.sh`):** Validates the full SD card provisioning pipeline, offline package caching, and POSIX shell syntax against a temporary fake SD card without needing physical hardware.
 
 ---
 
@@ -20,7 +21,10 @@ A lightweight, read-only, 100% offline-booting **Alpine Linux (`aarch64`)** prin
 ```text
 .
 ├── build-alpine-ovl.sh   # Cross-platform (Linux & macOS) builder & SD card provisioner
-└── README.md             # Setup, network TUI, watchdog, and POS integration documentation
+├── test-build.sh         # Automated end-to-end fake SD card & syntax validation test
+├── .gitignore            # Excludes offline APK caches and generated build artifacts
+├── LICENSE               # MIT License
+└── README.md             # Setup, network TUI, watchdog, testing, and POS integration guide
 ```
 
 ---
@@ -79,6 +83,29 @@ ssh root@<current-ip>
 - **[1] Set Static IP Address:** Prompts for an IPv4 address in CIDR notation (e.g., `10.0.0.135/24`) and a Gateway/DNS IP (e.g., `10.0.0.138`), updates `/root/wifi-fallback.sh`, commits the overlay to `mmcblk0p1`, and optionally applies the IP immediately while printing an updated status receipt.
 - **[2] Switch to DHCP:** Reverts `wlan0` back to `udhcpc` (DHCP) and persists the change.
 - **[3] Print Current Status Receipt:** Restarts `rawprint` to reprint the current network and USB printer status slip.
+
+---
+
+## Automated Testing (Fake SD Card)
+
+You can run a full end-to-end test of `build-alpine-ovl.sh` without a physical SD card using `test-build.sh`:
+
+```bash
+chmod +x test-build.sh
+./test-build.sh
+```
+
+What `test-build.sh` verifies:
+1. Creates an isolated temporary fake SD card directory (`/tmp/fake-sdcard.*`).
+2. Runs `./build-alpine-ovl.sh` end-to-end, including downloading and extracting the latest Alpine Linux RPi `aarch64` base image and offline `.apk` cache.
+3. Verifies that all kernel/bootloader files, `headless.apkovl.tar.gz`, and all 16 expected scripts/configurations exist.
+4. Validates POSIX shell syntax (`sh -n`) for every script packaged inside the overlay and automatically cleans up temporary directories upon exit.
+
+To inspect the generated fake SD card and extracted overlay contents after the test completes, pass `--keep`:
+
+```bash
+./test-build.sh --keep
+```
 
 ---
 
