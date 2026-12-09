@@ -121,7 +121,7 @@ while true; do
 done
 
 while true; do
-    prompt_secret "Root Password (min. 8 chars, also used for Fallback AP WPA2): " ROOT_PW
+    prompt_secret "Root Password (min. 8 chars, used for SSH, Web UI & Fallback AP WPA2): " ROOT_PW
     if [[ ${#ROOT_PW} -lt 8 ]]; then
         echo "Too short: WPA2 requires at least 8 characters."
         continue
@@ -216,6 +216,7 @@ mkdir -p "$WORKDIR/etc/apk" \
          "$WORKDIR/etc/runlevels/sysinit" \
          "$WORKDIR/etc/runlevels/boot" \
          "$WORKDIR/etc/runlevels/default" \
+         "$WORKDIR/var/www/cgi-bin" \
          "$WORKDIR/root"
 
 # Hostname & Timezone
@@ -238,7 +239,7 @@ PRINTER_MODE="AUTO"
 STATUS_RECEIPT="1"
 EOF
 
-# Initial Root Password for First Boot
+# Initial Root Password for First Boot (used for /etc/shadow + Web UI Basic Auth)
 printf 'root:%s\n' "$ROOT_PW" > "$WORKDIR/root/.init_pw"
 chmod 600 "$WORKDIR/root/.init_pw"
 
@@ -386,29 +387,17 @@ cat << 'EOF' > "$WORKDIR/etc/crontabs/root"
 * * * * * /root/print-watchdog.sh
 EOF
 
-# Interactive Network TUI (/root/set-ip.sh)
-cat << 'EOF' > "$WORKDIR/root/set-ip.sh"
+# Shared Helper Library for Network & Printer Config (/root/printpi-lib.sh)
+# Used by CLI TUIs (set-ip.sh, set-printer.sh) and BusyBox Web UI CGI
+cat << 'EOF' > "$WORKDIR/root/printpi-lib.sh"
 #!/bin/sh
-set -e
-
 WIFI_SCRIPT="/root/wifi-fallback.sh"
+CONF_FILE="/etc/printer.conf"
+WPA_CLIENT="/etc/wpa_supplicant/client.conf"
+HTTPD_CONF="/etc/httpd.conf"
 BOOT_DEV="/media/mmcblk0p1"
 
-C_RESET='\033[0m'
-C_BOLD='\033[1m'
-C_CYAN='\033[36m'
-C_GREEN='\033[32m'
-C_YELLOW='\033[33m'
-C_RED='\033[31m'
-
-require_root() {
-    if [ "$(id -u)" -ne 0 ]; then
-        printf "${C_RED}Error: This script must be run as root.${C_RESET}\n"
-        exit 1
-    fi
-}
-
-get_current_mode() {
+get_net_mode() {
     if [ -f "$WIFI_SCRIPT" ] && grep -q "udhcpc" "$WIFI_SCRIPT"; then
         echo "DHCP"
     elif [ -f "$WIFI_SCRIPT" ] && grep -q "ip route replace default" "$WIFI_SCRIPT"; then
@@ -424,6 +413,10 @@ get_current_ip() {
 
 get_current_gw() {
     ip route 2>/dev/null | awk '/^default/ {print $3; exit}'
+}
+
+get_wifi_ssid() {
+    grep -m1 'ssid=' "$WPA_CLIENT" 2>/dev/null | cut -d'"' -f2
 }
 
 validate_cidr() {
@@ -498,13 +491,168 @@ INNER_TAIL
     chmod +x "$WIFI_SCRIPT"
 }
 
-commit_overlay() {
-    printf "\n${C_CYAN}[*] Saving configuration to SD card (lbu commit)...${C_RESET}\n"
+write_wifi_creds() {
+    NEW_SSID="$1"
+    NEW_PSK="$2"
+    cat << WPAEOF > "$WPA_CLIENT"
+ctrl_interface=/var/run/wpa_supplicant
+ap_scan=1
+
+network={
+    ssid="$NEW_SSID"
+    psk="$NEW_PSK"
+}
+WPAEOF
+    chmod 600 "$WPA_CLIENT"
+}
+
+sync_httpd_auth() {
+    ROOT_HASH=$(awk -F: '$1=="root"{print $2}' /etc/shadow 2>/dev/null || true)
+    if [ -n "$ROOT_HASH" ]; then
+        printf '/:root:%s\n' "$ROOT_HASH" > "$HTTPD_CONF"
+        chmod 600 "$HTTPD_CONF"
+    fi
+}
+
+load_printer_conf() {
+    PRINTER_MODE="AUTO"
+    STATUS_RECEIPT="1"
+    [ -f "$CONF_FILE" ] && . "$CONF_FILE"
+}
+
+save_printer_conf() {
+    cat << CONF > "$CONF_FILE"
+PRINTER_MODE="$PRINTER_MODE"
+STATUS_RECEIPT="$STATUS_RECEIPT"
+CONF
+}
+
+get_usb_vid() {
+    if [ -c /dev/usb/lp0 ]; then
+        USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
+        cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000"
+    else
+        echo "0000"
+    fi
+}
+
+get_usb_info() {
+    if [ -c /dev/usb/lp0 ]; then
+        USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
+        VID=$(cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000")
+        PID=$(cat "$USB_DEV_DIR/idProduct" 2>/dev/null || echo "0000")
+        PROD=$(cat "$USB_DEV_DIR/product" 2>/dev/null || echo "USB Printer")
+        echo "${VID}:${PID} (${PROD})"
+    else
+        echo "No printer detected on /dev/usb/lp0"
+    fi
+}
+
+resolve_effective_mode() {
+    case "$PRINTER_MODE" in
+        STAR|ESCPOS|ZPL|EPL) echo "$PRINTER_MODE" ;;
+        *)
+            VID=$(get_usb_vid)
+            case "$VID" in
+                0519) echo "STAR" ;;
+                0a5f) echo "ZPL" ;;
+                *)    echo "ESCPOS" ;;
+            esac
+            ;;
+    esac
+}
+
+get_resolved_desc() {
+    EFF=$(resolve_effective_mode)
+    if [ "$PRINTER_MODE" = "AUTO" ]; then
+        SRC="auto via USB VID"
+    else
+        SRC="forced"
+    fi
+    case "$EFF" in
+        STAR)   echo "Star Line Mode ($SRC, Cut: ESC d 3)" ;;
+        ZPL)    echo "Zebra ZPL Label ($SRC, ^XA..^XZ)" ;;
+        EPL)    echo "Zebra EPL2 Label ($SRC, N/A/P1)" ;;
+        *)      echo "ESC/POS Receipt ($SRC, Cut: GS V A 3)" ;;
+    esac
+}
+
+print_test_output() {
+    [ -c /dev/usb/lp0 ] || return 1
+    ln -sf /dev/usb/lp0 /dev/bondrucker
+    EFF=$(resolve_effective_mode)
+    HOST=$(hostname)
+    IP_ADDR=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
+
+    case "$EFF" in
+        ZPL)
+            printf "^XA\n^CI28\n^FO30,30^A0N,30,30^FDPRINTER MODE TEST^FS\n^FO30,68^GB380,2,2^FS\n^FO30,82^A0N,24,24^FDHost: %s^FS\n^FO30,110^A0N,24,24^FDIP:   %s^FS\n^FO30,138^A0N,24,24^FDMode: %s (ZPL)^FS\n^XZ\n" \
+                "$HOST" "${IP_ADDR:-No IP}" "$PRINTER_MODE" > /dev/bondrucker
+            ;;
+        EPL)
+            printf "\nN\nA30,20,0,3,1,1,N,\"PRINTER MODE TEST\"\nLO30,55,380,2\nA30,70,0,2,1,1,N,\"Host: %s\"\nA30,95,0,2,1,1,N,\"IP:   %s\"\nA30,120,0,2,1,1,N,\"Mode: %s (EPL)\"\nP1\n" \
+                "$HOST" "${IP_ADDR:-No IP}" "$PRINTER_MODE" > /dev/bondrucker
+            ;;
+        STAR)
+            printf "\x1b\x40\n==============================\n" > /dev/bondrucker
+            printf "  PRINTER MODE TEST\n" >> /dev/bondrucker
+            printf "==============================\n" >> /dev/bondrucker
+            printf "Setting : %s\n" "$PRINTER_MODE" >> /dev/bondrucker
+            printf "Active  : Star Line Mode\n" >> /dev/bondrucker
+            printf "==============================\n\n\n\n\x1b\x64\x03" >> /dev/bondrucker
+            ;;
+        *)
+            printf "\x1b\x40\n==============================\n" > /dev/bondrucker
+            printf "  PRINTER MODE TEST\n" >> /dev/bondrucker
+            printf "==============================\n" >> /dev/bondrucker
+            printf "Setting : %s\n" "$PRINTER_MODE" >> /dev/bondrucker
+            printf "Active  : ESC/POS Mode\n" >> /dev/bondrucker
+            printf "==============================\n\n\n\n\x1d\x56\x41\x03" >> /dev/bondrucker
+            ;;
+    esac
+    return 0
+}
+
+commit_all_lbu() {
     mount -o remount,rw "$BOOT_DEV" 2>/dev/null || true
     lbu include /root
+    lbu include /etc/init.d/rawprint
+    lbu include /etc/printer.conf
+    lbu include /etc/httpd.conf
+    lbu include /etc/mdev.conf
+    lbu include /etc/crontabs
+    lbu include /etc/modules
+    lbu include /var/www
     lbu commit -d mmcblk0p1
     sync
     mount -o remount,ro "$BOOT_DEV" 2>/dev/null || true
+}
+EOF
+chmod +x "$WORKDIR/root/printpi-lib.sh"
+
+# Interactive Network TUI (/root/set-ip.sh)
+cat << 'EOF' > "$WORKDIR/root/set-ip.sh"
+#!/bin/sh
+set -e
+. /root/printpi-lib.sh
+
+C_RESET='\033[0m'
+C_BOLD='\033[1m'
+C_CYAN='\033[36m'
+C_GREEN='\033[32m'
+C_YELLOW='\033[33m'
+C_RED='\033[31m'
+
+require_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        printf "${C_RED}Error: This script must be run as root.${C_RESET}\n"
+        exit 1
+    fi
+}
+
+commit_overlay() {
+    printf "\n${C_CYAN}[*] Saving configuration to SD card (lbu commit)...${C_RESET}\n"
+    commit_all_lbu
     printf "${C_GREEN}[✓] Configuration persisted on %s.${C_RESET}\n" "$BOOT_DEV"
 }
 
@@ -513,7 +661,7 @@ apply_now_prompt() {
     read -r APPLY
     case "$APPLY" in
         y|Y|yes|YES)
-            printf "${C_CYAN}[*] Reconfiguring wlan0 (SSH session may disconnect if IP changed)...${C_RESET}\n"
+            printf "${C_CYAN}[*] Reconfiguring wlan0 (SSH/Web session may disconnect if IP changed)...${C_RESET}\n"
             "$WIFI_SCRIPT"
             if [ -x /etc/init.d/rawprint ]; then
                 rc-service rawprint restart
@@ -575,7 +723,7 @@ configure_dhcp() {
 
 draw_ui() {
     clear 2>/dev/null || true
-    MODE=$(get_current_mode)
+    MODE=$(get_net_mode)
     CUR_IP=$(get_current_ip)
     CUR_GW=$(get_current_gw)
     HOST=$(hostname)
@@ -645,13 +793,11 @@ main "$@"
 EOF
 chmod +x "$WORKDIR/root/set-ip.sh"
 
-# Interactive Printer Mode Switcher TUI (/root/set-printer.sh) - Software Override Only (No EEPROM Writes)
+# Interactive Printer Mode Switcher TUI (/root/set-printer.sh)
 cat << 'EOF' > "$WORKDIR/root/set-printer.sh"
 #!/bin/sh
 set -e
-
-CONF_FILE="/etc/printer.conf"
-BOOT_DEV="/media/mmcblk0p1"
+. /root/printpi-lib.sh
 
 C_RESET='\033[0m'
 C_BOLD='\033[1m'
@@ -667,119 +813,16 @@ require_root() {
     fi
 }
 
-load_conf() {
-    PRINTER_MODE="AUTO"
-    STATUS_RECEIPT="1"
-    [ -f "$CONF_FILE" ] && . "$CONF_FILE"
-}
-
-save_conf() {
-    cat << CONF > "$CONF_FILE"
-PRINTER_MODE="$PRINTER_MODE"
-STATUS_RECEIPT="$STATUS_RECEIPT"
-CONF
+persist_printer() {
+    save_printer_conf
     printf "\n${C_CYAN}[*] Persisting printer configuration (lbu commit)...${C_RESET}\n"
-    mount -o remount,rw "$BOOT_DEV" 2>/dev/null || true
-    lbu include "$CONF_FILE"
-    lbu commit -d mmcblk0p1
-    sync
-    mount -o remount,ro "$BOOT_DEV" 2>/dev/null || true
+    commit_all_lbu
     printf "${C_GREEN}[✓] Configuration saved on %s.${C_RESET}\n" "$BOOT_DEV"
-}
-
-get_usb_vid() {
-    if [ -c /dev/usb/lp0 ]; then
-        USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
-        cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000"
-    else
-        echo "0000"
-    fi
-}
-
-get_usb_info() {
-    if [ -c /dev/usb/lp0 ]; then
-        USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
-        VID=$(cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000")
-        PID=$(cat "$USB_DEV_DIR/idProduct" 2>/dev/null || echo "0000")
-        PROD=$(cat "$USB_DEV_DIR/product" 2>/dev/null || echo "USB Printer")
-        echo "${VID}:${PID} (${PROD})"
-    else
-        echo "No printer detected on /dev/usb/lp0"
-    fi
-}
-
-resolve_effective_mode() {
-    case "$PRINTER_MODE" in
-        STAR|ESCPOS|ZPL|EPL) echo "$PRINTER_MODE" ;;
-        *)
-            VID=$(get_usb_vid)
-            case "$VID" in
-                0519) echo "STAR" ;;
-                0a5f) echo "ZPL" ;;
-                *)    echo "ESCPOS" ;;
-            esac
-            ;;
-    esac
-}
-
-get_resolved_desc() {
-    EFF=$(resolve_effective_mode)
-    if [ "$PRINTER_MODE" = "AUTO" ]; then
-        SRC="auto via USB VID"
-    else
-        SRC="forced"
-    fi
-    case "$EFF" in
-        STAR)   echo "Star Line Mode ($SRC, Cut: ESC d 3)" ;;
-        ZPL)    echo "Zebra ZPL Label ($SRC, ^XA..^XZ)" ;;
-        EPL)    echo "Zebra EPL2 Label ($SRC, N/A/P1)" ;;
-        *)      echo "ESC/POS Receipt ($SRC, Cut: GS V A 3)" ;;
-    esac
-}
-
-print_test_output() {
-    if [ ! -c /dev/usb/lp0 ]; then
-        printf "\n${C_RED}Error: /dev/usb/lp0 not found. Is the printer connected and powered on?${C_RESET}\n"
-        return
-    fi
-    ln -sf /dev/usb/lp0 /dev/bondrucker
-    EFF=$(resolve_effective_mode)
-    HOST=$(hostname)
-    IP_ADDR=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
-
-    printf "\n${C_CYAN}[*] Sending %s test output to /dev/bondrucker...${C_RESET}\n" "$EFF"
-    case "$EFF" in
-        ZPL)
-            printf "^XA\n^CI28\n^FO30,30^A0N,30,30^FDPRINTER MODE TEST^FS\n^FO30,68^GB380,2,2^FS\n^FO30,82^A0N,24,24^FDHost: %s^FS\n^FO30,110^A0N,24,24^FDIP:   %s^FS\n^FO30,138^A0N,24,24^FDMode: %s (ZPL)^FS\n^XZ\n" \
-                "$HOST" "${IP_ADDR:-No IP}" "$PRINTER_MODE" > /dev/bondrucker
-            ;;
-        EPL)
-            printf "\nN\nA30,20,0,3,1,1,N,\"PRINTER MODE TEST\"\nLO30,55,380,2\nA30,70,0,2,1,1,N,\"Host: %s\"\nA30,95,0,2,1,1,N,\"IP:   %s\"\nA30,120,0,2,1,1,N,\"Mode: %s (EPL)\"\nP1\n" \
-                "$HOST" "${IP_ADDR:-No IP}" "$PRINTER_MODE" > /dev/bondrucker
-            ;;
-        STAR)
-            printf "\x1b\x40\n==============================\n" > /dev/bondrucker
-            printf "  PRINTER MODE TEST\n" >> /dev/bondrucker
-            printf "==============================\n" >> /dev/bondrucker
-            printf "Setting : %s\n" "$PRINTER_MODE" >> /dev/bondrucker
-            printf "Active  : Star Line Mode\n" >> /dev/bondrucker
-            printf "==============================\n\n\n\n\x1b\x64\x03" >> /dev/bondrucker
-            ;;
-        *)
-            printf "\x1b\x40\n==============================\n" > /dev/bondrucker
-            printf "  PRINTER MODE TEST\n" >> /dev/bondrucker
-            printf "==============================\n" >> /dev/bondrucker
-            printf "Setting : %s\n" "$PRINTER_MODE" >> /dev/bondrucker
-            printf "Active  : ESC/POS Mode\n" >> /dev/bondrucker
-            printf "==============================\n\n\n\n\x1d\x56\x41\x03" >> /dev/bondrucker
-            ;;
-    esac
-    printf "${C_GREEN}[✓] Test print sent.${C_RESET}\n"
 }
 
 draw_ui() {
     clear 2>/dev/null || true
-    load_conf
+    load_printer_conf
     USB_STR=$(get_usb_info)
     RESOLVED=$(get_resolved_desc)
     if [ "$STATUS_RECEIPT" = "1" ]; then
@@ -820,66 +863,31 @@ main() {
         draw_ui
         read -r CHOICE
         case "$CHOICE" in
-            1)
-                load_conf
-                PRINTER_MODE="AUTO"
-                save_conf
-                printf "\nPress Enter to return to menu..."
-                read -r _
-                ;;
-            2)
-                load_conf
-                PRINTER_MODE="STAR"
-                save_conf
-                printf "\nPress Enter to return to menu..."
-                read -r _
-                ;;
-            3)
-                load_conf
-                PRINTER_MODE="ESCPOS"
-                save_conf
-                printf "\nPress Enter to return to menu..."
-                read -r _
-                ;;
-            4)
-                load_conf
-                PRINTER_MODE="ZPL"
-                save_conf
-                printf "\nPress Enter to return to menu..."
-                read -r _
-                ;;
-            5)
-                load_conf
-                PRINTER_MODE="EPL"
-                save_conf
-                printf "\nPress Enter to return to menu..."
-                read -r _
-                ;;
+            1) load_printer_conf; PRINTER_MODE="AUTO"; persist_printer; printf "\nPress Enter..."; read -r _ ;;
+            2) load_printer_conf; PRINTER_MODE="STAR"; persist_printer; printf "\nPress Enter..."; read -r _ ;;
+            3) load_printer_conf; PRINTER_MODE="ESCPOS"; persist_printer; printf "\nPress Enter..."; read -r _ ;;
+            4) load_printer_conf; PRINTER_MODE="ZPL"; persist_printer; printf "\nPress Enter..."; read -r _ ;;
+            5) load_printer_conf; PRINTER_MODE="EPL"; persist_printer; printf "\nPress Enter..."; read -r _ ;;
             6)
-                load_conf
-                if [ "$STATUS_RECEIPT" = "1" ]; then
-                    STATUS_RECEIPT="0"
-                else
-                    STATUS_RECEIPT="1"
-                fi
-                save_conf
-                printf "\nPress Enter to return to menu..."
+                load_printer_conf
+                if [ "$STATUS_RECEIPT" = "1" ]; then STATUS_RECEIPT="0"; else STATUS_RECEIPT="1"; fi
+                persist_printer
+                printf "\nPress Enter..."
                 read -r _
                 ;;
             7)
-                load_conf
-                print_test_output
-                printf "\nPress Enter to return to menu..."
+                load_printer_conf
+                printf "\n${C_CYAN}[*] Sending test output...${C_RESET}\n"
+                if print_test_output; then
+                    printf "${C_GREEN}[✓] Test print sent.${C_RESET}\n"
+                else
+                    printf "${C_RED}Error: /dev/usb/lp0 not found.${C_RESET}\n"
+                fi
+                printf "\nPress Enter..."
                 read -r _
                 ;;
-            0|q|Q)
-                printf "Exiting.\n"
-                exit 0
-                ;;
-            *)
-                printf "${C_RED}Invalid selection.${C_RESET}\n"
-                sleep 1
-                ;;
+            0|q|Q) printf "Exiting.\n"; exit 0 ;;
+            *) printf "${C_RED}Invalid selection.${C_RESET}\n"; sleep 1 ;;
         esac
     done
 }
@@ -887,6 +895,306 @@ main() {
 main "$@"
 EOF
 chmod +x "$WORKDIR/root/set-printer.sh"
+
+# ------------------------------------------------------------------------------
+# Mini Web Server (BusyBox httpd on Port 80, Basic Auth via root password)
+# ------------------------------------------------------------------------------
+cat << 'EOF' > "$WORKDIR/etc/httpd.conf"
+/:root:*
+EOF
+chmod 600 "$WORKDIR/etc/httpd.conf"
+
+cat << 'EOF' > "$WORKDIR/var/www/index.html"
+<!DOCTYPE html>
+<html>
+<head>
+<meta http-equiv="refresh" content="0; url=/cgi-bin/config.cgi">
+<title>Printserver Config</title>
+</head>
+<body><a href="/cgi-bin/config.cgi">Open Printserver Configuration</a></body>
+</html>
+EOF
+
+cat << 'EOF' > "$WORKDIR/var/www/cgi-bin/config.cgi"
+#!/bin/sh
+. /root/printpi-lib.sh
+
+urldecode() {
+    printf '%b' "$(echo "$1" | sed 's/+/ /g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"
+}
+
+html_escape() {
+    printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'
+}
+
+MSG=""
+MSG_CLASS="ok"
+
+if [ "$REQUEST_METHOD" = "POST" ]; then
+    BODY=$(cat)
+    ACTION=""
+    PRINTER_MODE_IN=""
+    STATUS_RECEIPT_IN="0"
+    NET_MODE_IN=""
+    STATIC_IP_IN=""
+    GATEWAY_IN=""
+    WIFI_SSID_IN=""
+    WIFI_PSK_IN=""
+    NEW_ROOT_PW_IN=""
+
+    OLD_IFS="$IFS"
+    IFS='&'
+    for pair in $BODY; do
+        k=$(urldecode "${pair%%=*}")
+        v=$(urldecode "${pair#*=}")
+        case "$k" in
+            action) ACTION="$v" ;;
+            printer_mode) PRINTER_MODE_IN="$v" ;;
+            status_receipt) STATUS_RECEIPT_IN="$v" ;;
+            net_mode) NET_MODE_IN="$v" ;;
+            static_ip) STATIC_IP_IN="$v" ;;
+            gateway) GATEWAY_IN="$v" ;;
+            wifi_ssid) WIFI_SSID_IN="$v" ;;
+            wifi_psk) WIFI_PSK_IN="$v" ;;
+            new_root_pw) NEW_ROOT_PW_IN="$v" ;;
+        esac
+    done
+    IFS="$OLD_IFS"
+
+    case "$ACTION" in
+        save_printer)
+            load_printer_conf
+            case "$PRINTER_MODE_IN" in
+                AUTO|STAR|ESCPOS|ZPL|EPL) PRINTER_MODE="$PRINTER_MODE_IN" ;;
+            esac
+            if [ "$STATUS_RECEIPT_IN" = "1" ]; then
+                STATUS_RECEIPT="1"
+            else
+                STATUS_RECEIPT="0"
+            fi
+            save_printer_conf
+            commit_all_lbu
+            MSG="Printer configuration saved and persisted to SD card."
+            ;;
+        test_print)
+            load_printer_conf
+            if print_test_output; then
+                MSG="Test receipt / label sent to /dev/bondrucker."
+            else
+                MSG="Error: No USB printer found on /dev/usb/lp0."
+                MSG_CLASS="err"
+            fi
+            ;;
+        save_network)
+            if [ "$NET_MODE_IN" = "STATIC" ]; then
+                if validate_cidr "$STATIC_IP_IN" && validate_ip "$GATEWAY_IN"; then
+                    write_wifi_script "STATIC" "$STATIC_IP_IN" "$GATEWAY_IN"
+                    commit_all_lbu
+                    MSG="Static IP ($STATIC_IP_IN) saved. Click 'Apply Network Now' or reboot to activate."
+                else
+                    MSG="Invalid Static IP (use CIDR, e.g. 10.0.0.135/24) or Gateway IPv4."
+                    MSG_CLASS="err"
+                fi
+            else
+                write_wifi_script "DHCP" "" ""
+                commit_all_lbu
+                MSG="DHCP mode saved. Click 'Apply Network Now' or reboot to activate."
+            fi
+            ;;
+        apply_network)
+            (sleep 1; "$WIFI_SCRIPT" >/dev/null 2>&1; rc-service rawprint restart >/dev/null 2>&1 || true) &
+            MSG="Reconfiguring wlan0 now. Reconnect using the new IP address if changed."
+            ;;
+        save_wifi)
+            if [ -n "$WIFI_SSID_IN" ] && [ ${#WIFI_PSK_IN} -ge 8 ]; then
+                write_wifi_creds "$WIFI_SSID_IN" "$WIFI_PSK_IN"
+                commit_all_lbu
+                MSG="POS Wi-Fi credentials updated and persisted. Apply network or reboot to connect."
+            else
+                MSG="SSID must not be empty and Wi-Fi password must be at least 8 characters."
+                MSG_CLASS="err"
+            fi
+            ;;
+        save_password)
+            if [ ${#NEW_ROOT_PW_IN} -ge 8 ]; then
+                printf 'root:%s\n' "$NEW_ROOT_PW_IN" | chpasswd -c SHA512
+                sync_httpd_auth
+                commit_all_lbu
+                MSG="Root password updated for SSH, Web UI, and lbu backup. Browser will ask to log in again."
+            else
+                MSG="Password too short (minimum 8 characters)."
+                MSG_CLASS="err"
+            fi
+            ;;
+    esac
+fi
+
+load_printer_conf
+HOST=$(html_escape "$(hostname)")
+NET_MODE=$(get_net_mode)
+CUR_IP=$(html_escape "$(get_current_ip)")
+CUR_GW=$(html_escape "$(get_current_gw)")
+CUR_SSID=$(html_escape "$(get_wifi_ssid)")
+USB_STR=$(html_escape "$(get_usb_info)")
+RESOLVED_DESC=$(html_escape "$(get_resolved_desc)")
+
+[ -z "$CUR_IP" ] && CUR_IP_INPUT="10.0.0.135/24" || CUR_IP_INPUT="$CUR_IP"
+[ -z "$CUR_GW" ] && CUR_GW_INPUT="10.0.0.138" || CUR_GW_INPUT="$CUR_GW"
+
+SEL_AUTO=""; SEL_STAR=""; SEL_ESCPOS=""; SEL_ZPL=""; SEL_EPL=""
+case "$PRINTER_MODE" in
+    STAR) SEL_STAR="selected" ;;
+    ESCPOS) SEL_ESCPOS="selected" ;;
+    ZPL) SEL_ZPL="selected" ;;
+    EPL) SEL_EPL="selected" ;;
+    *) SEL_AUTO="selected" ;;
+esac
+
+CHK_RECEIPT=""
+[ "$STATUS_RECEIPT" = "1" ] && CHK_RECEIPT="checked"
+
+SEL_DHCP=""; SEL_STATIC=""
+[ "$NET_MODE" = "STATIC" ] && SEL_STATIC="selected" || SEL_DHCP="selected"
+
+printf "Content-Type: text/html; charset=utf-8\r\n\r\n"
+cat << HTMLEOF
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${HOST} - Printserver Config</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 16px; }
+  .wrap { max-width: 680px; margin: 0 auto; }
+  h1 { font-size: 1.35rem; margin: 0 0 12px; color: #38bdf8; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  h2 { font-size: 1.05rem; margin: 0 0 12px; color: #f8fafc; border-bottom: 1px solid #334155; padding-bottom: 6px; }
+  .kv { display: grid; grid-template-columns: 145px 1fr; gap: 6px; font-size: 0.9rem; }
+  .kv span:first-child { color: #94a3b8; }
+  label { display: block; font-size: 0.85rem; color: #cbd5e1; margin: 10px 0 4px; }
+  input[type=text], input[type=password], select {
+    width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px;
+    border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.95rem;
+  }
+  .chk { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 0.9rem; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+  button {
+    background: #0284c7; color: #fff; border: none; border-radius: 6px; padding: 9px 14px;
+    font-size: 0.9rem; font-weight: 600; cursor: pointer;
+  }
+  button.sec { background: #334155; }
+  button.warn { background: #d97706; }
+  .msg { padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; font-size: 0.9rem; }
+  .ok { background: #064e3b; border: 1px solid #10b981; color: #d1fae5; }
+  .err { background: #7f1d1d; border: 1px solid #ef4444; color: #fee2e2; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Alpine Raw Printserver &mdash; ${HOST}</h1>
+HTMLEOF
+
+if [ -n "$MSG" ]; then
+    printf '<div class="msg %s">%s</div>\n' "$MSG_CLASS" "$(html_escape "$MSG")"
+fi
+
+cat << HTMLEOF
+  <div class="card">
+    <h2>System &amp; Printer Status</h2>
+    <div class="kv">
+      <span>Raw TCP Port:</span><span><strong>9100</strong> (JetDirect / Socket)</span>
+      <span>Active IP:</span><span><strong>${CUR_IP:-None}</strong> (${NET_MODE})</span>
+      <span>Connected Wi-Fi:</span><span>${CUR_SSID:-Not configured}</span>
+      <span>Detected USB:</span><span>${USB_STR}</span>
+      <span>Effective Output:</span><span>${RESOLVED_DESC}</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Printer Protocol &amp; Cutter Mode</h2>
+    <form method="post" action="/cgi-bin/config.cgi">
+      <label for="printer_mode">Command / Cutter Mode (Software-only, no EEPROM writes)</label>
+      <select id="printer_mode" name="printer_mode">
+        <option value="AUTO" ${SEL_AUTO}>AUTO (0519=Star, 0a5f=ZPL, else ESC/POS)</option>
+        <option value="ESCPOS" ${SEL_ESCPOS}>Force ESC/POS (Cut: GS V A 3)</option>
+        <option value="STAR" ${SEL_STAR}>Force Star Line Mode (Cut: ESC d 3)</option>
+        <option value="ZPL" ${SEL_ZPL}>Force Zebra ZPL (^XA ... ^XZ)</option>
+        <option value="EPL" ${SEL_EPL}>Force Zebra EPL2 (N / A / P1)</option>
+      </select>
+      <label class="chk">
+        <input type="checkbox" name="status_receipt" value="1" ${CHK_RECEIPT}>
+        Print status receipt / label on boot &amp; USB hotplug
+      </label>
+      <div class="row">
+        <button type="submit" name="action" value="save_printer">Save Printer Config</button>
+        <button type="submit" name="action" value="test_print" class="sec">Print Test Receipt / Label</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>IPv4 Network Configuration (wlan0)</h2>
+    <form method="post" action="/cgi-bin/config.cgi">
+      <label for="net_mode">IP Assignment</label>
+      <select id="net_mode" name="net_mode">
+        <option value="DHCP" ${SEL_DHCP}>DHCP (Automatic)</option>
+        <option value="STATIC" ${SEL_STATIC}>Static IPv4</option>
+      </select>
+      <label for="static_ip">Static IP (CIDR notation, e.g. 10.0.0.135/24)</label>
+      <input type="text" id="static_ip" name="static_ip" value="${CUR_IP_INPUT}">
+      <label for="gateway">Default Gateway &amp; DNS (e.g. 10.0.0.138)</label>
+      <input type="text" id="gateway" name="gateway" value="${CUR_GW_INPUT}">
+      <div class="row">
+        <button type="submit" name="action" value="save_network">Save Network Config</button>
+        <button type="submit" name="action" value="apply_network" class="warn">Apply Network Now</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>POS Wi-Fi Credentials</h2>
+    <form method="post" action="/cgi-bin/config.cgi">
+      <label for="wifi_ssid">Wi-Fi SSID</label>
+      <input type="text" id="wifi_ssid" name="wifi_ssid" value="${CUR_SSID}">
+      <label for="wifi_psk">Wi-Fi WPA2 Password</label>
+      <input type="password" id="wifi_psk" name="wifi_psk" placeholder="Enter new Wi-Fi password">
+      <div class="row">
+        <button type="submit" name="action" value="save_wifi">Save Wi-Fi Credentials</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>Admin / Root Password (SSH &amp; Web UI)</h2>
+    <form method="post" action="/cgi-bin/config.cgi">
+      <label for="new_root_pw">New Root Password (min. 8 characters)</label>
+      <input type="password" id="new_root_pw" name="new_root_pw" placeholder="Enter new root password">
+      <div class="row">
+        <button type="submit" name="action" value="save_password">Change Root Password</button>
+      </div>
+    </form>
+  </div>
+</div>
+</body>
+</html>
+HTMLEOF
+EOF
+chmod +x "$WORKDIR/var/www/cgi-bin/config.cgi"
+
+# BusyBox httpd OpenRC Service (Port 80, Basic Auth protected)
+cat << 'EOF' > "$WORKDIR/etc/init.d/miniweb"
+#!/sbin/openrc-run
+name="miniweb"
+command="/usr/sbin/httpd"
+command_args="-f -p 80 -h /var/www -c /etc/httpd.conf -r Printserver-Admin"
+command_background="yes"
+pidfile="/run/miniweb.pid"
+depend() {
+    need net localmount
+}
+EOF
+chmod +x "$WORKDIR/etc/init.d/miniweb"
 
 # SSH Configuration
 cat << 'EOF' > "$WORKDIR/etc/ssh/sshd_config"
@@ -1018,6 +1326,7 @@ echo "usb/lp0 root:lp 660 */root/printer-hotplug.sh" >> /etc/mdev.conf
 modprobe bcm2835_wdt 2>/dev/null || true
 
 rc-update -u
+rc-service miniweb start
 rc-service rawprint start
 EOF
 chmod +x "$WORKDIR/root/setup-printer.sh"
@@ -1027,12 +1336,14 @@ cat << 'EOF' > "$WORKDIR/etc/init.d/firstboot-printer"
 #!/sbin/openrc-run
 depend() {
     need networking localmount
-    before sshd rawprint
+    before sshd rawprint miniweb
 }
 start() {
+    . /root/printpi-lib.sh
     if [ -f /root/.init_pw ]; then
         chpasswd -c SHA512 < /root/.init_pw
         rm -f /root/.init_pw
+        sync_httpd_auth
     fi
 
     if /root/setup-printer.sh; then
@@ -1041,15 +1352,7 @@ start() {
         rc-update del firstboot-printer default
         rm -f /etc/init.d/firstboot-printer
         rm -f /media/mmcblk0p1/headless.apkovl.tar.gz
-        lbu include /root
-        lbu include /etc/init.d/rawprint
-        lbu include /etc/printer.conf
-        lbu include /etc/mdev.conf
-        lbu include /etc/crontabs
-        lbu include /etc/modules
-        lbu commit -d mmcblk0p1
-        sync
-        mount -o remount,ro /media/mmcblk0p1 2>/dev/null || true
+        commit_all_lbu
         eend 0
     else
         eend 1
@@ -1067,6 +1370,7 @@ ln -sf /etc/init.d/networking "$WORKDIR/etc/runlevels/boot/networking"
 ln -sf /etc/init.d/sshd "$WORKDIR/etc/runlevels/default/sshd"
 ln -sf /etc/init.d/crond "$WORKDIR/etc/runlevels/default/crond"
 ln -sf /etc/init.d/watchdog "$WORKDIR/etc/runlevels/default/watchdog"
+ln -sf /etc/init.d/miniweb "$WORKDIR/etc/runlevels/default/miniweb"
 ln -sf /etc/init.d/firstboot-printer "$WORKDIR/etc/runlevels/default/firstboot-printer"
 ln -sf /etc/init.d/rawprint "$WORKDIR/etc/runlevels/default/rawprint"
 

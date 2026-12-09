@@ -80,6 +80,7 @@ REQUIRED_FILES=(
     "etc/lbu/lbu.conf"
     "etc/modules"
     "etc/printer.conf"
+    "etc/httpd.conf"
     "etc/crontabs/root"
     "etc/network/interfaces"
     "etc/wpa_supplicant/client.conf"
@@ -87,28 +88,32 @@ REQUIRED_FILES=(
     "etc/udhcpd.conf"
     "etc/ssh/sshd_config"
     "etc/init.d/rawprint"
+    "etc/init.d/miniweb"
     "etc/init.d/firstboot-printer"
+    "root/printpi-lib.sh"
     "root/wifi-fallback.sh"
     "root/printer-hotplug.sh"
     "root/print-watchdog.sh"
     "root/set-ip.sh"
     "root/set-printer.sh"
     "root/setup-printer.sh"
+    "var/www/index.html"
+    "var/www/cgi-bin/config.cgi"
 )
 
 for req in "${REQUIRED_FILES[@]}"; do
     [[ -f "$TMP_CHECK/$req" ]] || { echo "FAIL: Missing $req inside overlay"; exit 1; }
 done
-echo "[OK] All ${#REQUIRED_FILES[@]} expected configuration files and scripts present in overlay."
+echo "[OK] All ${#REQUIRED_FILES[@]} expected configuration files, web UI files, and scripts present."
 
-# 4. Verify ZPL & EPL support is embedded in set-printer.sh and rawprint
-grep -q "0a5f" "$TMP_CHECK/root/set-printer.sh" || { echo "FAIL: Zebra VID 0a5f missing in set-printer.sh"; exit 1; }
+# 4. Verify ZPL & EPL support is embedded
+grep -q "0a5f" "$TMP_CHECK/root/printpi-lib.sh" || { echo "FAIL: Zebra VID 0a5f missing in printpi-lib.sh"; exit 1; }
 grep -q "ZPL" "$TMP_CHECK/root/set-printer.sh" || { echo "FAIL: ZPL mode missing in set-printer.sh"; exit 1; }
 grep -q "EPL" "$TMP_CHECK/root/set-printer.sh" || { echo "FAIL: EPL mode missing in set-printer.sh"; exit 1; }
 grep -q "0a5f" "$TMP_CHECK/etc/init.d/rawprint" || { echo "FAIL: Zebra VID 0a5f missing in rawprint"; exit 1; }
 echo "[OK] Zebra ZPL & EPL modes (including VID 0a5f auto-detection) verified."
 
-for script in "$TMP_CHECK"/root/*.sh "$TMP_CHECK"/etc/init.d/*; do
+for script in "$TMP_CHECK"/root/*.sh "$TMP_CHECK"/etc/init.d/* "$TMP_CHECK"/var/www/cgi-bin/*.cgi; do
     sh -n "$script"
     echo "[OK] POSIX syntax valid: ${script#$TMP_CHECK}"
 done

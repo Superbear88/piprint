@@ -4,14 +4,14 @@ A lightweight, read-only, 100% offline-booting **Alpine Linux (`aarch64`)** prin
 
 ## Features
 
-- **One-Step SD Card Provisioning (Linux & macOS):** `build-alpine-ovl.sh` detects mounted SD cards, automatically downloads and extracts the latest Alpine Linux Raspberry Pi (`aarch64`) release if missing, caches `socat` and all `.apk` dependencies offline, and writes `headless.apkovl.tar.gz`.
+- **One-Step SD Card Provisioning (Linux & macOS):** `build-alpine-ovl.sh` detects mounted SD cards, automatically downloads and extracts the latest Alpine Linux Raspberry Pi (`aarch64`) release if missing, recursively caches `socat` and all `.apk` dependencies offline, and writes `headless.apkovl.tar.gz`.
 - **Automatic Fallback Access Point:** Connects to the configured POS Wi-Fi network via DHCP by default. If the Wi-Fi network is unreachable within 20 seconds, it automatically spawns a WPA2 fallback hotspot (`<hostname>-Setup` on `192.168.4.1/24`) for field recovery.
+- **Built-in Web Configuration UI (Port `80`):** Zero-dependency BusyBox `httpd` + POSIX CGI interface (`http://<ip>/` or `http://192.168.4.1/`) protected by HTTP Basic Auth (`root` + your root password). Configure printer protocol/cutter modes, DHCP/Static IPv4, POS Wi-Fi credentials, and the root password directly from any browser.
 - **Boot Status Output with Auto-Protocol Detection:** Every boot (and `rawprint` service restart) prints a status receipt or label displaying the hostname, Wi-Fi mode, assigned IP address, and USB Vendor/Product ID. Automatically selects the proper format based on USB Vendor ID:
   - `0519` (Star Micronics) $\rightarrow$ **Star Line Mode** (`\x1b\x64\x03` cut)
   - `0a5f` (Zebra Technologies) $\rightarrow$ **ZPL** (`^XA ... ^XZ` label)
-  - Default (Epson `04b8`, Bixolon, etc.) $\rightarrow$ **ESC/POS** (`\x1d\x56\x41\x03` cut)
-- **Interactive Network TUI (`/root/set-ip.sh`):** Zero-dependency POSIX shell TUI to switch `wlan0` between **DHCP** and **Static IP** and persist changes safely via `lbu commit` while keeping the SD card mounted read-only during normal operation.
-- **Interactive Printer Mode TUI (`/root/set-printer.sh`):** Software-only protocol & cutter switcher (`AUTO`, `STAR`, `ESCPOS`, `ZPL`, `EPL`) plus boot status output toggle (`ON`/`OFF`) stored in `/etc/printer.conf` (persisted via `lbu commit`, zero EEPROM writes).
+  - Default (Epson `04b8`, USB-to-Parallel bridges, Bixolon, etc.) $\rightarrow$ **ESC/POS** (`\x1d\x56\x41\x03` cut)
+- **On-Device SSH TUIs (`/root/set-ip.sh` & `/root/set-printer.sh`):** Interactive POSIX shell menus for terminal-based network and printer management, persisting all changes via `lbu commit` while keeping `/media/mmcblk0p1` mounted read-only during normal operation.
 - **USB Hotplug & Multi-Layer Watchdog:**
   - `mdev` USB hotplug handler (`/root/printer-hotplug.sh`) automatically restarts `rawprint` when the printer is power-cycled or reconnected.
   - 1-minute `crond` watchdog (`/root/print-watchdog.sh`) monitors Wi-Fi connectivity and the port `9100` listener.
@@ -25,7 +25,7 @@ A lightweight, read-only, 100% offline-booting **Alpine Linux (`aarch64`)** prin
 .
 ├── build-alpine-ovl.sh   # Host builder script (Linux & macOS) to provision SD card & offline overlay
 ├── test-build.sh         # Automated end-to-end dry-run test using a temporary fake SD card
-├── HARDWARE.md           # Verified hardware list & compatibility notes
+├── HARDWARE.md           # Verified hardware list & USB-to-Parallel compatibility notes
 ├── .gitignore            # Ignores local cache/, *.apkovl.tar.gz, and downloaded base images
 ├── LICENSE               # MIT License
 └── README.md
@@ -50,19 +50,31 @@ chmod +x build-alpine-ovl.sh
 
 1. **Select Target:** Choose your mounted SD card partition from the detected list (`/Volumes/...`, `/media/...`, `/run/media/...`, `/mnt/...`).
 2. **Base Image Download:** If `boot/vmlinuz-rpi` is not yet present on the card, confirm `[Y]` to automatically download and extract the latest Alpine Linux RPi `aarch64` release.
-3. **Credentials & Hostname:** Enter the **POS Wi-Fi SSID & Password**, a **Root Password** (minimum 8 characters; also serves as the WPA2 passphrase for `<hostname>-Setup`), and the **Hostname** (default: `printpi`).
+3. **Credentials & Hostname:** Enter the **POS Wi-Fi SSID & Password**, a **Root Password** (minimum 8 characters; used for SSH, the Web UI, and the `<hostname>-Setup` fallback AP), and the **Hostname** (default: `printpi`).
 
 ### 3. First Boot
-1. Connect the USB printer to the Raspberry Pi Zero 2 W (via OTG adapter) and power it on.
-2. On first boot, `firstboot-printer` installs the cached `.apk` packages offline, generates SSH host keys, enables the hardware and cron watchdogs, persists `<hostname>.apkovl.tar.gz` via `lbu commit`, remounts `/media/mmcblk0p1` read-only, and prints the **PRINTSERVER READY** receipt or label showing the assigned IP address.
+1. Connect the USB printer (or USB-to-Parallel adapter) to the Raspberry Pi Zero 2 W via OTG adapter and power it on.
+2. On first boot, `firstboot-printer` installs the cached `.apk` packages offline, generates SSH host keys, syncs the root SHA-512 hash into `/etc/httpd.conf`, starts `miniweb` (Port `80`) and `rawprint` (Port `9100`), persists `<hostname>.apkovl.tar.gz` via `lbu commit`, remounts `/media/mmcblk0p1` read-only, and prints the **PRINTSERVER READY** receipt or label showing the assigned IP address.
 
 ---
 
-## On-Device Management TUIs
+## Managing the Printserver
 
-### Network Configuration (`/root/set-ip.sh`)
-Switch between **DHCP** and a **Static IP** at any time without editing files manually:
+### Option A: Browser Web UI (`http://<ip>/`)
+Open `http://<assigned-ip>/` (or `http://192.168.4.1/` when connected to the `<hostname>-Setup` fallback AP) in any browser:
 
+- **Username:** `root`
+- **Password:** `<your-root-password>`
+
+From the Web UI you can:
+1. **Printer Protocol & Cutter Mode:** Switch between `AUTO`, `ESCPOS`, `STAR`, `ZPL`, and `EPL` (software-only, no EEPROM writes), toggle the boot status receipt/label (`ON`/`OFF`), or trigger a test print.
+2. **IPv4 Network (`wlan0`):** Switch between **DHCP** and **Static IPv4** (CIDR notation + Gateway/DNS) and apply immediately.
+3. **POS Wi-Fi Credentials:** Update the target Wi-Fi SSID and WPA2 password.
+4. **Admin / Root Password:** Update the `root` password across `/etc/shadow`, `/etc/httpd.conf`, and the `lbu` overlay backup.
+
+### Option B: SSH Terminal TUIs
+
+#### Network Configuration (`/root/set-ip.sh`)
 ```sh
 ssh root@<current-ip>
 /root/set-ip.sh
@@ -85,9 +97,7 @@ ssh root@<current-ip>
 +----------------------------------------------------------+
 ```
 
-### Printer Language & Status Output Mode (`/root/set-printer.sh`)
-Override the software printer protocol (`STAR`, `ESCPOS`, `ZPL`, `EPL`) or disable the boot status print without writing to printer EEPROM:
-
+#### Printer Language & Status Output Mode (`/root/set-printer.sh`)
 ```sh
 ssh root@<current-ip>
 /root/set-printer.sh
@@ -97,38 +107,40 @@ ssh root@<current-ip>
 +----------------------------------------------------------+
 |         ALPINE PRINTSERVER - PRINTER MODE                |
 +----------------------------------------------------------+
-  Detected USB  : 04b8:0202 (EPSON TM-T88IV)
+  Detected USB  : 067b:2305 (IEEE-1284 Controller)
   Config Mode   : AUTO
-  Effective Mode: ESC/POS Mode (auto-detected, Cut: GS V A 3)
-  Status Output : ENABLED (prints on boot/restart)
+  Effective Out : ESC/POS Receipt (auto via USB VID, Cut: GS V A 3)
+  Status Print  : ENABLED (prints on boot/restart)
 +----------------------------------------------------------+
-  [1] Auto-Detect by USB Vendor ID (0519=Star, 0a5f=ZPL, else ESC/POS)
+  [1] Auto-Detect by USB VID (0519=Star, 0a5f=ZPL, else ESC/POS)
   [2] Force Star Line Mode  (Software Cut: ESC d 3)
   [3] Force ESC/POS Mode    (Software Cut: GS V A 3)
-  [4] Force Zebra ZPL Mode  (Label: ^XA ... ^XZ)
-  [5] Force Zebra EPL Mode  (Label: N / P1)
+  [4] Force ZPL Mode        (Zebra Programming Language)
+  [5] Force EPL Mode        (Eltron Programming Language 2)
   [6] Toggle Boot Status Receipt / Label (ON / OFF)
   [7] Print Test Receipt / Label Now
   [0] Exit
 +----------------------------------------------------------+
 ```
 
-- **[1]–[5]:** Sets `PRINTER_MODE` (`AUTO`, `STAR`, `ESCPOS`, `ZPL`, or `EPL`) in `/etc/printer.conf` and persists via `lbu commit`.
-- **[6]:** Enables or disables the automatic **PRINTSERVER READY** receipt/label printed on boot and hotplug events.
-- **[7]:** Prints a test receipt or label using the currently active protocol.
-
 ---
 
 ## Testing & POS / Label Integration
 
 ### Automated Dry-Run Test (Fake SD Card)
-Run `test-build.sh` on Linux or macOS to execute a full end-to-end build into a temporary directory (downloading the Alpine RPi base image, caching offline APKs, building the overlay, and validating POSIX syntax of all packaged scripts with `sh -n`):
+Run `test-build.sh` on Linux or macOS to execute an automated end-to-end build into a temporary directory (caching offline APKs, building the overlay, checking ZPL/EPL/WebUI files, and validating POSIX syntax of all packaged scripts with `sh -n`):
 
 ```bash
 chmod +x test-build.sh
+
+# Full test including Alpine RPi base tarball download:
 ./test-build.sh
-# Or keep temporary directories for inspection:
-./test-build.sh --keep
+
+# Fast test (skips ~60 MB RPi tarball download, tests overlay & APKs only):
+./test-build.sh --fast
+
+# Keep temporary directories afterwards for manual inspection:
+./test-build.sh --fast --keep
 ```
 
 ### Verify Raw Port 9100 from Linux / macOS
