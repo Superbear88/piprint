@@ -69,8 +69,9 @@ fi
 # 2. Verify overlay archive & offline APK cache (including resolved dependencies)
 [[ -f "$FAKE_SD/headless.apkovl.tar.gz" ]] || { echo "FAIL: headless.apkovl.tar.gz missing"; exit 1; }
 ls "$FAKE_SD/cache/"socat-*.apk >/dev/null 2>&1 || { echo "FAIL: socat APK missing in cache"; exit 1; }
+ls "$FAKE_SD/cache/"busybox-extras-*.apk >/dev/null 2>&1 || { echo "FAIL: busybox-extras APK missing in cache"; exit 1; }
 ls "$FAKE_SD/cache/"libcrypto*.apk >/dev/null 2>&1 || { echo "FAIL: libcrypto dependency APK missing in cache"; exit 1; }
-echo "[OK] Overlay (headless.apkovl.tar.gz) and offline APK cache (with dependencies) created."
+echo "[OK] Overlay (headless.apkovl.tar.gz) and offline APK cache (socat, busybox-extras, libs) created."
 
 # 3. Extract overlay and validate POSIX shell syntax & required files
 tar -xzf "$FAKE_SD/headless.apkovl.tar.gz" -C "$TMP_CHECK"
@@ -106,12 +107,13 @@ for req in "${REQUIRED_FILES[@]}"; do
 done
 echo "[OK] All ${#REQUIRED_FILES[@]} expected configuration files, web UI files, and scripts present."
 
-# 4. Verify ZPL & EPL support is embedded
+# 4. Verify ZPL, EPL & Manual AP Mode support
 grep -q "0a5f" "$TMP_CHECK/root/printpi-lib.sh" || { echo "FAIL: Zebra VID 0a5f missing in printpi-lib.sh"; exit 1; }
+grep -q "MODE=AP" "$TMP_CHECK/root/printpi-lib.sh" || { echo "FAIL: Manual AP mode missing in printpi-lib.sh"; exit 1; }
 grep -q "ZPL" "$TMP_CHECK/root/set-printer.sh" || { echo "FAIL: ZPL mode missing in set-printer.sh"; exit 1; }
 grep -q "EPL" "$TMP_CHECK/root/set-printer.sh" || { echo "FAIL: EPL mode missing in set-printer.sh"; exit 1; }
 grep -q "0a5f" "$TMP_CHECK/etc/init.d/rawprint" || { echo "FAIL: Zebra VID 0a5f missing in rawprint"; exit 1; }
-echo "[OK] Zebra ZPL & EPL modes (including VID 0a5f auto-detection) verified."
+echo "[OK] Zebra ZPL/EPL modes and manual AP mode verified."
 
 for script in "$TMP_CHECK"/root/*.sh "$TMP_CHECK"/etc/init.d/* "$TMP_CHECK"/var/www/cgi-bin/*.cgi; do
     sh -n "$script"

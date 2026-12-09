@@ -174,8 +174,8 @@ for block in data.strip().split("\n\n"):
         pname = re.split(r"[=<>~]", p, 1)[0]
         provides.setdefault(pname, pkg)
 
-# Resolve socat + all its transitive dependencies automatically from APKINDEX
-queue = ["socat"]
+# Resolve socat + busybox-extras + all transitive dependencies from APKINDEX
+queue = ["socat", "busybox-extras"]
 resolved = set()
 while queue:
     cur = queue.pop(0)
@@ -254,6 +254,7 @@ alpine-base
 openssh
 wpa_supplicant
 socat
+busybox-extras
 EOF
 
 # Network Interface & WPA Supplicant Configs
@@ -365,7 +366,7 @@ chmod +x "$WORKDIR/root/printer-hotplug.sh"
 # Minute-by-Minute Print & Wi-Fi Watchdog (/root/print-watchdog.sh)
 cat << 'EOF' > "$WORKDIR/root/print-watchdog.sh"
 #!/bin/sh
-# 1. Check Wi-Fi connection (unless intentionally running in Fallback AP mode)
+# 1. Check Wi-Fi connection (unless intentionally running in Fallback / Forced AP mode)
 if ! ip -4 -o addr show wlan0 2>/dev/null | grep -q "192.168.4.1"; then
     if ! wpa_cli -i wlan0 status 2>/dev/null | grep -q "wpa_state=COMPLETED"; then
         /root/wifi-fallback.sh >/dev/null 2>&1 || true
@@ -398,7 +399,9 @@ HTTPD_CONF="/etc/httpd.conf"
 BOOT_DEV="/media/mmcblk0p1"
 
 get_net_mode() {
-    if [ -f "$WIFI_SCRIPT" ] && grep -q "udhcpc" "$WIFI_SCRIPT"; then
+    if [ -f "$WIFI_SCRIPT" ] && grep -q "# MODE=AP" "$WIFI_SCRIPT"; then
+        echo "AP"
+    elif [ -f "$WIFI_SCRIPT" ] && grep -q "udhcpc" "$WIFI_SCRIPT"; then
         echo "DHCP"
     elif [ -f "$WIFI_SCRIPT" ] && grep -q "ip route replace default" "$WIFI_SCRIPT"; then
         echo "STATIC"
@@ -419,6 +422,10 @@ get_wifi_ssid() {
     grep -m1 'ssid=' "$WPA_CLIENT" 2>/dev/null | cut -d'"' -f2
 }
 
+get_wifi_psk() {
+    grep -m1 'psk=' "$WPA_CLIENT" 2>/dev/null | cut -d'"' -f2
+}
+
 validate_cidr() {
     echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$'
 }
@@ -431,6 +438,31 @@ write_wifi_script() {
     MODE="$1"
     STATIC_IP="$2"
     GATEWAY="$3"
+
+    if [ "$MODE" = "AP" ]; then
+        cat << 'INNER_AP' > "$WIFI_SCRIPT"
+#!/bin/sh
+# MODE=AP
+set -e
+
+w=0
+while [ ! -d /sys/class/net/wlan0 ] && [ "$w" -lt 15 ]; do
+    sleep 1
+    w=$((w + 1))
+done
+
+ip link set wlan0 up
+killall wpa_supplicant udhcpd udhcpc 2>/dev/null || true
+rm -f /var/run/wpa_supplicant/wlan0
+ip addr flush dev wlan0
+ip addr add 192.168.4.1/24 dev wlan0
+wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ap.conf
+touch /var/lib/misc/udhcpd.leases
+udhcpd /etc/udhcpd.conf
+INNER_AP
+        chmod +x "$WIFI_SCRIPT"
+        return 0
+    fi
 
     cat << 'INNER_HEAD' > "$WIFI_SCRIPT"
 #!/bin/sh
@@ -721,6 +753,23 @@ configure_dhcp() {
     esac
 }
 
+configure_ap() {
+    HOST=$(hostname)
+    printf "\n${C_BOLD}--- Force Setup Access Point (AP Mode) ---${C_RESET}\n"
+    printf "Start standalone hotspot '${C_CYAN}%s-Setup${C_RESET}' on ${C_CYAN}192.168.4.1/24${C_RESET}? [y/N]: " "$HOST"
+    read -r CONFIRM
+    case "$CONFIRM" in
+        y|Y|yes|YES)
+            write_wifi_script "AP" "" ""
+            commit_overlay
+            apply_now_prompt
+            ;;
+        *)
+            printf "${C_YELLOW}Cancelled.${C_RESET}\n"
+            ;;
+    esac
+}
+
 draw_ui() {
     clear 2>/dev/null || true
     MODE=$(get_net_mode)
@@ -737,18 +786,19 @@ draw_ui() {
     printf "  Config Mode : ${C_GREEN}${C_BOLD}%s${C_RESET}\n" "$MODE"
     printf "  Active IP   : ${C_BOLD}%s${C_RESET}\n" "${CUR_IP:-None}"
     printf "  Gateway     : ${C_BOLD}%s${C_RESET}\n" "${CUR_GW:-None}"
-    printf "  Fallback AP : 192.168.4.1/24 (%s-Setup)\n" "$HOST"
+    printf "  Setup AP    : 192.168.4.1/24 (%s-Setup)\n" "$HOST"
     printf "${C_CYAN}"
     printf "+----------------------------------------------------------+\n"
     printf "${C_RESET}"
     printf "  ${C_BOLD}[1]${C_RESET} Set Static IP Address (IPv4/CIDR + Gateway/DNS)\n"
-    printf "  ${C_BOLD}[2]${C_RESET} Switch to DHCP (Automatic IP)\n"
-    printf "  ${C_BOLD}[3]${C_RESET} Print Current Status Receipt / Label\n"
+    printf "  ${C_BOLD}[2]${C_RESET} Switch to DHCP (Automatic IP in POS Wi-Fi)\n"
+    printf "  ${C_BOLD}[3]${C_RESET} Force Setup Access Point (192.168.4.1 Hotspot)\n"
+    printf "  ${C_BOLD}[4]${C_RESET} Print Current Status Receipt / Label\n"
     printf "  ${C_BOLD}[0]${C_RESET} Exit\n"
     printf "${C_CYAN}"
     printf "+----------------------------------------------------------+\n"
     printf "${C_RESET}"
-    printf "Select an option [0-3]: "
+    printf "Select an option [0-4]: "
 }
 
 main() {
@@ -768,6 +818,11 @@ main() {
                 read -r _
                 ;;
             3)
+                configure_ap
+                printf "\nPress Enter to return to menu..."
+                read -r _
+                ;;
+            4)
                 if [ -x /etc/init.d/rawprint ]; then
                     printf "\n${C_CYAN}[*] Restarting rawprint to trigger status output...${C_RESET}\n"
                     rc-service rawprint restart
@@ -986,34 +1041,41 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
             fi
             ;;
         save_network)
-            if [ "$NET_MODE_IN" = "STATIC" ]; then
-                if validate_cidr "$STATIC_IP_IN" && validate_ip "$GATEWAY_IN"; then
-                    write_wifi_script "STATIC" "$STATIC_IP_IN" "$GATEWAY_IN"
-                    commit_all_lbu
-                    MSG="Static IP ($STATIC_IP_IN) saved. Click 'Apply Network Now' or reboot to activate."
-                else
-                    MSG="Invalid Static IP (use CIDR, e.g. 10.0.0.135/24) or Gateway IPv4."
-                    MSG_CLASS="err"
-                fi
-            else
-                write_wifi_script "DHCP" "" ""
+            if [ "$NET_MODE_IN" = "AP" ]; then
+                write_wifi_script "AP" "" ""
                 commit_all_lbu
-                MSG="DHCP mode saved. Click 'Apply Network Now' or reboot to activate."
+                MSG="Setup Access Point mode saved (192.168.4.1/24). Click 'Apply Network Now' or reboot to start hotspot."
+            else
+                EFF_PSK="$WIFI_PSK_IN"
+                [ -z "$EFF_PSK" ] && EFF_PSK="$(get_wifi_psk)"
+
+                if [ -z "$WIFI_SSID_IN" ]; then
+                    MSG="POS Wi-Fi SSID must not be empty."
+                    MSG_CLASS="err"
+                elif [ ${#EFF_PSK} -lt 8 ]; then
+                    MSG="Wi-Fi WPA2 password must be at least 8 characters."
+                    MSG_CLASS="err"
+                elif [ "$NET_MODE_IN" = "STATIC" ]; then
+                    if validate_cidr "$STATIC_IP_IN" && validate_ip "$GATEWAY_IN"; then
+                        write_wifi_creds "$WIFI_SSID_IN" "$EFF_PSK"
+                        write_wifi_script "STATIC" "$STATIC_IP_IN" "$GATEWAY_IN"
+                        commit_all_lbu
+                        MSG="Wi-Fi & Static IP ($STATIC_IP_IN) saved. Click 'Apply Network Now' or reboot to activate."
+                    else
+                        MSG="Invalid Static IP (use CIDR, e.g. 10.0.0.135/24) or Gateway IPv4."
+                        MSG_CLASS="err"
+                    fi
+                else
+                    write_wifi_creds "$WIFI_SSID_IN" "$EFF_PSK"
+                    write_wifi_script "DHCP" "" ""
+                    commit_all_lbu
+                    MSG="Wi-Fi & DHCP settings saved. Click 'Apply Network Now' or reboot to activate."
+                fi
             fi
             ;;
         apply_network)
             (sleep 1; "$WIFI_SCRIPT" >/dev/null 2>&1; rc-service rawprint restart >/dev/null 2>&1 || true) &
-            MSG="Reconfiguring wlan0 now. Reconnect using the new IP address if changed."
-            ;;
-        save_wifi)
-            if [ -n "$WIFI_SSID_IN" ] && [ ${#WIFI_PSK_IN} -ge 8 ]; then
-                write_wifi_creds "$WIFI_SSID_IN" "$WIFI_PSK_IN"
-                commit_all_lbu
-                MSG="POS Wi-Fi credentials updated and persisted. Apply network or reboot to connect."
-            else
-                MSG="SSID must not be empty and Wi-Fi password must be at least 8 characters."
-                MSG_CLASS="err"
-            fi
+            MSG="Reconfiguring wlan0 now. Reconnect via POS Wi-Fi or Setup AP (http://192.168.4.1/)."
             ;;
         save_password)
             if [ ${#NEW_ROOT_PW_IN} -ge 8 ]; then
@@ -1053,8 +1115,12 @@ esac
 CHK_RECEIPT=""
 [ "$STATUS_RECEIPT" = "1" ] && CHK_RECEIPT="checked"
 
-SEL_DHCP=""; SEL_STATIC=""
-[ "$NET_MODE" = "STATIC" ] && SEL_STATIC="selected" || SEL_DHCP="selected"
+SEL_DHCP=""; SEL_STATIC=""; SEL_AP=""
+case "$NET_MODE" in
+    STATIC) SEL_STATIC="selected" ;;
+    AP)     SEL_AP="selected" ;;
+    *)      SEL_DHCP="selected" ;;
+esac
 
 printf "Content-Type: text/html; charset=utf-8\r\n\r\n"
 cat << HTMLEOF
@@ -1076,6 +1142,11 @@ cat << HTMLEOF
   input[type=text], input[type=password], select {
     width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px;
     border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.95rem;
+  }
+  .hint { font-size: 0.8rem; color: #94a3b8; margin-top: 4px; }
+  .info-box {
+    margin-top: 12px; padding: 10px 12px; border-radius: 6px;
+    background: #0f172a; border: 1px solid #334155; font-size: 0.85rem; color: #cbd5e1;
   }
   .chk { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 0.9rem; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
@@ -1105,7 +1176,8 @@ cat << HTMLEOF
     <div class="kv">
       <span>Raw TCP Port:</span><span><strong>9100</strong> (JetDirect / Socket)</span>
       <span>Active IP:</span><span><strong>${CUR_IP:-None}</strong> (${NET_MODE})</span>
-      <span>Connected Wi-Fi:</span><span>${CUR_SSID:-Not configured}</span>
+      <span>POS Wi-Fi SSID:</span><span>${CUR_SSID:-Not configured}</span>
+      <span>Setup AP SSID:</span><span>${HOST}-Setup (192.168.4.1/24)</span>
       <span>Detected USB:</span><span>${USB_STR}</span>
       <span>Effective Output:</span><span>${RESOLVED_DESC}</span>
     </div>
@@ -1134,33 +1206,40 @@ cat << HTMLEOF
   </div>
 
   <div class="card">
-    <h2>IPv4 Network Configuration (wlan0)</h2>
+    <h2>Wi-Fi &amp; Network Configuration (wlan0)</h2>
     <form method="post" action="/cgi-bin/config.cgi">
-      <label for="net_mode">IP Assignment</label>
-      <select id="net_mode" name="net_mode">
-        <option value="DHCP" ${SEL_DHCP}>DHCP (Automatic)</option>
-        <option value="STATIC" ${SEL_STATIC}>Static IPv4</option>
+      <label for="net_mode">Operating Mode</label>
+      <select id="net_mode" name="net_mode" onchange="updateNetFields()">
+        <option value="DHCP" ${SEL_DHCP}>DHCP Client (Automatic IP in POS Wi-Fi + AP Fallback)</option>
+        <option value="STATIC" ${SEL_STATIC}>Static IPv4 Client (Fixed IP in POS Wi-Fi + AP Fallback)</option>
+        <option value="AP" ${SEL_AP}>Force Setup Access Point (${HOST}-Setup @ 192.168.4.1/24)</option>
       </select>
-      <label for="static_ip">Static IP (CIDR notation, e.g. 10.0.0.135/24)</label>
-      <input type="text" id="static_ip" name="static_ip" value="${CUR_IP_INPUT}">
-      <label for="gateway">Default Gateway &amp; DNS (e.g. 10.0.0.138)</label>
-      <input type="text" id="gateway" name="gateway" value="${CUR_GW_INPUT}">
-      <div class="row">
-        <button type="submit" name="action" value="save_network">Save Network Config</button>
-        <button type="submit" name="action" value="apply_network" class="warn">Apply Network Now</button>
-      </div>
-    </form>
-  </div>
 
-  <div class="card">
-    <h2>POS Wi-Fi Credentials</h2>
-    <form method="post" action="/cgi-bin/config.cgi">
-      <label for="wifi_ssid">Wi-Fi SSID</label>
-      <input type="text" id="wifi_ssid" name="wifi_ssid" value="${CUR_SSID}">
-      <label for="wifi_psk">Wi-Fi WPA2 Password</label>
-      <input type="password" id="wifi_psk" name="wifi_psk" placeholder="Enter new Wi-Fi password">
+      <div id="client_fields">
+        <label for="wifi_ssid">POS Wi-Fi SSID</label>
+        <input type="text" id="wifi_ssid" name="wifi_ssid" value="${CUR_SSID}">
+
+        <label for="wifi_psk">POS Wi-Fi WPA2 Password</label>
+        <input type="password" id="wifi_psk" name="wifi_psk" placeholder="Leave blank to keep current Wi-Fi password">
+        <div class="hint">Leave blank when only switching between DHCP and Static IP.</div>
+      </div>
+
+      <div id="static_fields">
+        <label for="static_ip">Static IP (CIDR notation, e.g. 10.0.0.135/24)</label>
+        <input type="text" id="static_ip" name="static_ip" value="${CUR_IP_INPUT}">
+
+        <label for="gateway">Default Gateway &amp; DNS (e.g. 10.0.0.138)</label>
+        <input type="text" id="gateway" name="gateway" value="${CUR_GW_INPUT}">
+      </div>
+
+      <div id="ap_info" class="info-box" style="display:none;">
+        Standalone Hotspot: <strong>${HOST}-Setup</strong> &bull; IP: <strong>192.168.4.1/24</strong> (DHCP .10&ndash;.50)<br>
+        WPA2 Password matches the current <strong>root</strong> password.
+      </div>
+
       <div class="row">
-        <button type="submit" name="action" value="save_wifi">Save Wi-Fi Credentials</button>
+        <button type="submit" name="action" value="save_network">Save Wi-Fi &amp; Network</button>
+        <button type="submit" name="action" value="apply_network" class="warn">Apply Network Now</button>
       </div>
     </form>
   </div>
@@ -1176,6 +1255,15 @@ cat << HTMLEOF
     </form>
   </div>
 </div>
+<script>
+function updateNetFields() {
+  var m = document.getElementById('net_mode').value;
+  document.getElementById('client_fields').style.display = (m === 'AP') ? 'none' : 'block';
+  document.getElementById('static_fields').style.display = (m === 'STATIC') ? 'block' : 'none';
+  document.getElementById('ap_info').style.display = (m === 'AP') ? 'block' : 'none';
+}
+updateNetFields();
+</script>
 </body>
 </html>
 HTMLEOF
@@ -1237,7 +1325,7 @@ start_pre() {
     HOST=$(hostname)
 
     if [ "$IP_ADDR" = "192.168.4.1" ]; then
-        MODE="FALLBACK-AP (${HOST}-Setup)"
+        MODE="SETUP-AP (${HOST}-Setup)"
     else
         SSID=$(grep -m1 'ssid=' /etc/wpa_supplicant/client.conf | cut -d'"' -f2)
         MODE="WLAN ($SSID)"

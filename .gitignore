@@ -9,3 +9,7 @@ alpine-rpi-*.tar.gz
 Thumbs.db
 *~
 *.swp
+*.dmg
+*.img
+headless.apkovl.tar.gz
+cache/
