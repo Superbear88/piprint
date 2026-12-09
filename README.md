@@ -4,15 +4,15 @@ A lightweight, read-only, 100% offline-booting **Alpine Linux (`aarch64`)** prin
 
 ## Features
 
-- **One-Step SD Card Provisioning (Linux & macOS):** `build-alpine-ovl.sh` detects mounted SD cards across `/Volumes`, `/media`, `/run/media`, and `/mnt`, automatically downloads and extracts the latest official **Alpine Linux Raspberry Pi (`aarch64`)** release onto a blank FAT32 SD card if not already present, caches `socat` + dependencies offline into `cache/`, and builds `headless.apkovl.tar.gz`.
+- **One-Step SD Card Provisioning (Linux & macOS):** `build-alpine-ovl.sh` detects mounted SD cards, automatically downloads and extracts the latest Alpine Linux Raspberry Pi (`aarch64`) release if missing, caches `socat` and all `.apk` dependencies offline, and writes `headless.apkovl.tar.gz`.
 - **Automatic Fallback Access Point:** Connects to the configured POS Wi-Fi network via DHCP by default. If the Wi-Fi network is unreachable within 20 seconds, it automatically spawns a WPA2 fallback hotspot (`<hostname>-Setup` on `192.168.4.1/24`) for field recovery.
 - **Boot Status Receipt with Auto-Cut Detection:** Every boot (and `rawprint` service restart) prints a status receipt displaying the hostname, Wi-Fi mode, assigned IP address, and USB Vendor/Product ID. Automatically selects the proper cutter sequence based on USB Vendor ID (`0519` Star Line Mode `\x1b\x64\x03` vs. ESC/POS `\x1d\x56\x41\x03`).
-- **Three-Layer Self-Healing Watchdog:**
-  1. **USB Hotplug (`mdev` + `/root/printer-hotplug.sh`):** Immediately updates `/dev/bondrucker` and restarts `rawprint` whenever the receipt printer is power-cycled or reconnected.
-  2. **Process & Wi-Fi Watchdog (`crond` + `/root/print-watchdog.sh`):** Runs every minute to verify `wpa_supplicant` connectivity, `/dev/usb/lp0` mapping, and TCP listener availability on port `9100`, automatically recovering any stalled service.
-  3. **Hardware Watchdog (`bcm2835_wdt`):** Enables the Raspberry Pi Broadcom hardware watchdog daemon to automatically reboot the appliance in the event of a kernel lockup.
-- **Interactive Terminal UI (`set-ip.sh`):** Built-in zero-dependency POSIX shell TUI to switch `wlan0` between **DHCP** and **Static IP** and persist changes safely via `lbu commit` while keeping the SD card mounted read-only during normal operation.
-- **Automated End-to-End Dry-Run Test (`test-build.sh`):** Validates the full SD card provisioning pipeline, offline package caching, and POSIX shell syntax against a temporary fake SD card without needing physical hardware.
+- **Interactive Network TUI (`/root/set-ip.sh`):** Zero-dependency POSIX shell TUI to switch `wlan0` between **DHCP** and **Static IP** and persist changes safely via `lbu commit` while keeping the SD card mounted read-only during normal operation.
+- **Interactive Printer Mode TUI (`/root/set-printer.sh`):** Software-only cutter & emulation switcher (`AUTO`, `STAR`, `ESCPOS`) plus boot status receipt toggle (`ON`/`OFF`) stored in `/etc/printer.conf` (persisted via `lbu commit`, zero EEPROM writes).
+- **USB Hotplug & Multi-Layer Watchdog:**
+  - `mdev` USB hotplug handler (`/root/printer-hotplug.sh`) automatically restarts `rawprint` when the printer is power-cycled or reconnected.
+  - 1-minute `crond` watchdog (`/root/print-watchdog.sh`) monitors Wi-Fi connectivity and the port `9100` listener.
+  - Broadcom hardware watchdog (`bcm2835_wdt`) automatically reboots the Raspberry Pi on kernel hangs.
 
 ---
 
@@ -20,11 +20,11 @@ A lightweight, read-only, 100% offline-booting **Alpine Linux (`aarch64`)** prin
 
 ```text
 .
-├── build-alpine-ovl.sh   # Cross-platform (Linux & macOS) builder & SD card provisioner
-├── test-build.sh         # Automated end-to-end fake SD card & syntax validation test
-├── .gitignore            # Excludes offline APK caches and generated build artifacts
+├── build-alpine-ovl.sh   # Host builder script (Linux & macOS) to provision SD card & offline overlay
+├── test-build.sh         # Automated end-to-end dry-run test using a temporary fake SD card
+├── .gitignore            # Ignores local cache/, *.apkovl.tar.gz, and downloaded base images
 ├── LICENSE               # MIT License
-└── README.md             # Setup, network TUI, watchdog, testing, and POS integration guide
+└── README.md
 ```
 
 ---
@@ -32,7 +32,7 @@ A lightweight, read-only, 100% offline-booting **Alpine Linux (`aarch64`)** prin
 ## Quick Start
 
 ### 1. Format the SD Card
-Format a microSD card as **FAT32** (`MS-DOS (FAT)` with MBR partition scheme) and insert it into your Linux or macOS machine.
+Format a microSD card as **FAT32** (MBR partition scheme) and insert it into your Linux or macOS machine.
 
 ### 2. Run the Builder Script (Linux & macOS)
 Requires `bash`, `curl`, `tar`, and `python3`.
@@ -44,19 +44,18 @@ chmod +x build-alpine-ovl.sh
 
 1. **Select Target:** Choose your mounted SD card partition from the detected list (`/Volumes/...`, `/media/...`, `/run/media/...`, `/mnt/...`).
 2. **Base Image Download:** If `boot/vmlinuz-rpi` is not yet present on the card, confirm `[Y]` to automatically download and extract the latest Alpine Linux RPi `aarch64` release.
-3. **Credentials & Hostname:** Enter the **POS Wi-Fi SSID & Password**, a **Root Password** (minimum 8 characters; also used as the WPA2 passphrase for `<hostname>-Setup`), and the **Hostname** (default: `printpi`).
-
-Once finished, safely eject the SD card.
+3. **Credentials & Hostname:** Enter the **POS Wi-Fi SSID & Password**, a **Root Password** (minimum 8 characters; also serves as the WPA2 passphrase for `<hostname>-Setup`), and the **Hostname** (default: `printpi`).
 
 ### 3. First Boot
 1. Connect the USB receipt printer to the Raspberry Pi Zero 2 W (via OTG adapter) and power it on.
-2. On first boot, `firstboot-printer` installs the cached `.apk` packages offline, generates SSH host keys, enables `crond` and the `bcm2835_wdt` hardware watchdog, persists `<hostname>.apkovl.tar.gz` via `lbu commit`, remounts `/media/mmcblk0p1` read-only, and prints the **PRINTSERVER READY** receipt showing the assigned IP address.
+2. On first boot, `firstboot-printer` installs the cached `.apk` packages offline, generates SSH host keys, enables the hardware and cron watchdogs, persists `<hostname>.apkovl.tar.gz` via `lbu commit`, remounts `/media/mmcblk0p1` read-only, and prints the **PRINTSERVER READY** receipt showing the assigned IP address.
 
 ---
 
-## Network Configuration (`set-ip.sh`)
+## On-Device Management TUIs
 
-To switch between **DHCP** and a **Static IP** at any time without editing configuration files manually:
+### Network Configuration (`/root/set-ip.sh`)
+Switch between **DHCP** and a **Static IP** at any time without editing files manually:
 
 ```sh
 ssh root@<current-ip>
@@ -82,34 +81,54 @@ ssh root@<current-ip>
 
 - **[1] Set Static IP Address:** Prompts for an IPv4 address in CIDR notation (e.g., `10.0.0.135/24`) and a Gateway/DNS IP (e.g., `10.0.0.138`), updates `/root/wifi-fallback.sh`, commits the overlay to `mmcblk0p1`, and optionally applies the IP immediately while printing an updated status receipt.
 - **[2] Switch to DHCP:** Reverts `wlan0` back to `udhcpc` (DHCP) and persists the change.
-- **[3] Print Current Status Receipt:** Restarts `rawprint` to reprint the current network and USB printer status slip.
+
+### Printer Cutter & Status Receipt Mode (`/root/set-printer.sh`)
+Override the software cutter sequence or disable the boot status receipt without writing to printer EEPROM:
+
+```sh
+ssh root@<current-ip>
+/root/set-printer.sh
+```
+
+```text
++----------------------------------------------------------+
+|         ALPINE PRINTSERVER - PRINTER MODE                |
++----------------------------------------------------------+
+  Detected USB  : 0519:0003 (Star Micronics)
+  Config Mode   : AUTO
+  Effective Cut : Star Line Mode (auto via VID 0519)
+  Status Receipt: ENABLED (prints on boot/restart)
++----------------------------------------------------------+
+  [1] Auto-Detect by USB Vendor ID (Default)
+  [2] Force Star Line Mode  (Software Cut: ESC d 3)
+  [3] Force ESC/POS Mode    (Software Cut: GS V A 3)
+  [4] Toggle Boot Status Receipt (ON / OFF)
+  [5] Print Test Receipt & Cut Now
+  [0] Exit
++----------------------------------------------------------+
+```
+
+- **[1]–[3]:** Sets `PRINTER_MODE` (`AUTO`, `STAR`, or `ESCPOS`) in `/etc/printer.conf` and persists via `lbu commit`. Useful if a Star printer is configured in ESC/POS emulation mode via memory switches.
+- **[4]:** Enables or disables the automatic **PRINTSERVER READY** receipt printed on boot and hotplug events.
+- **[5]:** Prints a test receipt using the currently selected software cutter sequence.
 
 ---
 
-## Automated Testing (Fake SD Card)
+## Testing & POS Integration
 
-You can run a full end-to-end test of `build-alpine-ovl.sh` without a physical SD card using `test-build.sh`:
+### Automated Dry-Run Test (Fake SD Card)
+Run `test-build.sh` on Linux or macOS to execute a full end-to-end build into a temporary directory (downloading the Alpine RPi base image, caching offline APKs, building the overlay, and validating POSIX syntax of all packaged scripts with `sh -n`):
 
 ```bash
 chmod +x test-build.sh
 ./test-build.sh
 ```
 
-What `test-build.sh` verifies:
-1. Creates an isolated temporary fake SD card directory (`/tmp/fake-sdcard.*`).
-2. Runs `./build-alpine-ovl.sh` end-to-end, including downloading and extracting the latest Alpine Linux RPi `aarch64` base image and offline `.apk` cache.
-3. Verifies that all kernel/bootloader files, `headless.apkovl.tar.gz`, and all 16 expected scripts/configurations exist.
-4. Validates POSIX shell syntax (`sh -n`) for every script packaged inside the overlay and automatically cleans up temporary directories upon exit.
-
-To inspect the generated fake SD card and extracted overlay contents after the test completes, pass `--keep`:
+By default, temporary directories are automatically removed upon exit. Pass `--keep` (`-k`) to inspect the generated fake SD card and extracted overlay tree afterwards:
 
 ```bash
 ./test-build.sh --keep
 ```
-
----
-
-## Testing & POS Integration
 
 ### Verify Raw Port 9100 from Linux / macOS
 ```bash

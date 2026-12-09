@@ -63,6 +63,7 @@ REQUIRED_FILES=(
     "etc/hostname"
     "etc/lbu/lbu.conf"
     "etc/modules"
+    "etc/printer.conf"
     "etc/crontabs/root"
     "etc/network/interfaces"
     "etc/wpa_supplicant/client.conf"
@@ -75,6 +76,7 @@ REQUIRED_FILES=(
     "root/printer-hotplug.sh"
     "root/print-watchdog.sh"
     "root/set-ip.sh"
+    "root/set-printer.sh"
     "root/setup-printer.sh"
 )
 

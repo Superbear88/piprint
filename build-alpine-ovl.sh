@@ -182,9 +182,15 @@ cat << 'EOF' > "$WORKDIR/etc/lbu/lbu.conf"
 LBU_MEDIA=mmcblk0p1
 EOF
 
-# Hardware Watchdog Kernel Module (Raspberry Pi bcm2835_wdt)
+# Hardware Watchdog Kernel Module (Broadcom RPi)
 cat << 'EOF' > "$WORKDIR/etc/modules"
 bcm2835_wdt
+EOF
+
+# Default Printer Emulation & Status Receipt Config (persisted via lbu)
+cat << 'EOF' > "$WORKDIR/etc/printer.conf"
+PRINTER_MODE="AUTO"
+STATUS_RECEIPT="1"
 EOF
 
 # Initial Root Password for First Boot
@@ -290,7 +296,7 @@ udhcpd /etc/udhcpd.conf
 EOF
 chmod +x "$WORKDIR/root/wifi-fallback.sh"
 
-# USB Printer Hotplug Handler (Triggered by mdev on power-cycle or reconnect)
+# USB Printer Hotplug Hook (/root/printer-hotplug.sh)
 cat << 'EOF' > "$WORKDIR/root/printer-hotplug.sh"
 #!/bin/sh
 case "$ACTION" in
@@ -310,17 +316,17 @@ esac
 EOF
 chmod +x "$WORKDIR/root/printer-hotplug.sh"
 
-# 1-Minute Process & Wi-Fi Watchdog (/root/print-watchdog.sh)
+# Minute-by-Minute Print & Wi-Fi Watchdog (/root/print-watchdog.sh)
 cat << 'EOF' > "$WORKDIR/root/print-watchdog.sh"
 #!/bin/sh
-# 1. Verify Wi-Fi association (skip if running in Fallback AP mode)
+# 1. Check Wi-Fi connection (unless intentionally running in Fallback AP mode)
 if ! ip -4 -o addr show wlan0 2>/dev/null | grep -q "192.168.4.1"; then
     if ! wpa_cli -i wlan0 status 2>/dev/null | grep -q "wpa_state=COMPLETED"; then
         /root/wifi-fallback.sh >/dev/null 2>&1 || true
     fi
 fi
 
-# 2. Verify USB printer device node & rawprint TCP listener on port 9100
+# 2. Check USB printer device node & rawprint TCP listener on port 9100
 if [ -c /dev/usb/lp0 ]; then
     [ -L /dev/bondrucker ] || ln -sf /dev/usb/lp0 /dev/bondrucker
     if ! rc-service rawprint status >/dev/null 2>&1 || ! netstat -tuln 2>/dev/null | grep -q ":9100 "; then
@@ -330,6 +336,7 @@ fi
 EOF
 chmod +x "$WORKDIR/root/print-watchdog.sh"
 
+# Root Crontab for Print & Wi-Fi Watchdog
 cat << 'EOF' > "$WORKDIR/etc/crontabs/root"
 * * * * * /root/print-watchdog.sh
 EOF
@@ -585,6 +592,202 @@ main "$@"
 EOF
 chmod +x "$WORKDIR/root/set-ip.sh"
 
+# Interactive Printer Mode Switcher TUI (/root/set-printer.sh) - Software Override Only (No EEPROM Writes)
+cat << 'EOF' > "$WORKDIR/root/set-printer.sh"
+#!/bin/sh
+set -e
+
+CONF_FILE="/etc/printer.conf"
+BOOT_DEV="/media/mmcblk0p1"
+
+C_RESET='\033[0m'
+C_BOLD='\033[1m'
+C_CYAN='\033[36m'
+C_GREEN='\033[32m'
+C_YELLOW='\033[33m'
+C_RED='\033[31m'
+
+require_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        printf "${C_RED}Error: This script must be run as root.${C_RESET}\n"
+        exit 1
+    fi
+}
+
+load_conf() {
+    PRINTER_MODE="AUTO"
+    STATUS_RECEIPT="1"
+    [ -f "$CONF_FILE" ] && . "$CONF_FILE"
+}
+
+save_conf() {
+    cat << CONF > "$CONF_FILE"
+PRINTER_MODE="$PRINTER_MODE"
+STATUS_RECEIPT="$STATUS_RECEIPT"
+CONF
+    printf "\n${C_CYAN}[*] Persisting printer configuration (lbu commit)...${C_RESET}\n"
+    mount -o remount,rw "$BOOT_DEV" 2>/dev/null || true
+    lbu include "$CONF_FILE"
+    lbu commit -d mmcblk0p1
+    sync
+    mount -o remount,ro "$BOOT_DEV" 2>/dev/null || true
+    printf "${C_GREEN}[✓] Configuration saved on %s.${C_RESET}\n" "$BOOT_DEV"
+}
+
+get_usb_info() {
+    if [ -c /dev/usb/lp0 ]; then
+        USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
+        VID=$(cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000")
+        PID=$(cat "$USB_DEV_DIR/idProduct" 2>/dev/null || echo "0000")
+        PROD=$(cat "$USB_DEV_DIR/product" 2>/dev/null || echo "USB Printer")
+        echo "${VID}:${PID} (${PROD})"
+    else
+        echo "No printer detected on /dev/usb/lp0"
+    fi
+}
+
+get_resolved_emul() {
+    case "$PRINTER_MODE" in
+        STAR)   echo "Star Line Mode (forced, Cut: ESC d 3)" ;;
+        ESCPOS) echo "ESC/POS Mode (forced, Cut: GS V A 3)" ;;
+        *)
+            USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
+            VID=$(cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000")
+            if [ "$VID" = "0519" ]; then
+                echo "Star Line Mode (auto via VID 0519)"
+            else
+                echo "ESC/POS Mode (auto default)"
+            fi
+            ;;
+    esac
+}
+
+print_test_cut() {
+    if [ ! -c /dev/usb/lp0 ]; then
+        printf "\n${C_RED}Error: /dev/usb/lp0 not found. Is the printer connected and powered on?${C_RESET}\n"
+        return
+    fi
+    ln -sf /dev/usb/lp0 /dev/bondrucker
+    RESOLVED=$(get_resolved_emul)
+    case "$PRINTER_MODE" in
+        STAR)   CUT_SEQ="\x1b\x64\x03" ;;
+        ESCPOS) CUT_SEQ="\x1d\x56\x41\x03" ;;
+        *)
+            USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
+            VID=$(cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000")
+            if [ "$VID" = "0519" ]; then
+                CUT_SEQ="\x1b\x64\x03"
+            else
+                CUT_SEQ="\x1d\x56\x41\x03"
+            fi
+            ;;
+    esac
+
+    printf "\n${C_CYAN}[*] Sending test receipt & cutter sequence...${C_RESET}\n"
+    printf "\x1b\x40\n==============================\n" > /dev/bondrucker
+    printf "  PRINTER MODE TEST\n" >> /dev/bondrucker
+    printf "==============================\n" >> /dev/bondrucker
+    printf "Setting : %s\n" "$PRINTER_MODE" >> /dev/bondrucker
+    printf "Active  : %s\n" "$RESOLVED" >> /dev/bondrucker
+    printf "==============================\n\n\n\n%b" "$CUT_SEQ" >> /dev/bondrucker
+    printf "${C_GREEN}[✓] Test receipt sent.${C_RESET}\n"
+}
+
+draw_ui() {
+    clear 2>/dev/null || true
+    load_conf
+    USB_STR=$(get_usb_info)
+    RESOLVED=$(get_resolved_emul)
+    if [ "$STATUS_RECEIPT" = "1" ]; then
+        RECEIPT_STR="${C_GREEN}${C_BOLD}ENABLED${C_RESET} (prints on boot/restart)"
+    else
+        RECEIPT_STR="${C_YELLOW}${C_BOLD}DISABLED${C_RESET} (silent start)"
+    fi
+
+    printf "${C_CYAN}${C_BOLD}"
+    printf "+----------------------------------------------------------+\n"
+    printf "|         ALPINE PRINTSERVER - PRINTER MODE                |\n"
+    printf "+----------------------------------------------------------+\n"
+    printf "${C_RESET}"
+    printf "  Detected USB  : ${C_BOLD}%s${C_RESET}\n" "$USB_STR"
+    printf "  Config Mode   : ${C_GREEN}${C_BOLD}%s${C_RESET}\n" "$PRINTER_MODE"
+    printf "  Effective Cut : %s\n" "$RESOLVED"
+    printf "  Status Receipt: %b\n" "$RECEIPT_STR"
+    printf "${C_CYAN}"
+    printf "+----------------------------------------------------------+\n"
+    printf "${C_RESET}"
+    printf "  ${C_BOLD}[1]${C_RESET} Auto-Detect by USB Vendor ID (Default)\n"
+    printf "  ${C_BOLD}[2]${C_RESET} Force Star Line Mode  (Software Cut: ESC d 3)\n"
+    printf "  ${C_BOLD}[3]${C_RESET} Force ESC/POS Mode    (Software Cut: GS V A 3)\n"
+    printf "  ${C_BOLD}[4]${C_RESET} Toggle Boot Status Receipt (ON / OFF)\n"
+    printf "  ${C_BOLD}[5]${C_RESET} Print Test Receipt & Cut Now\n"
+    printf "  ${C_BOLD}[0]${C_RESET} Exit\n"
+    printf "${C_CYAN}"
+    printf "+----------------------------------------------------------+\n"
+    printf "${C_RESET}"
+    printf "Select an option [0-5]: "
+}
+
+main() {
+    require_root
+    while true; do
+        draw_ui
+        read -r CHOICE
+        case "$CHOICE" in
+            1)
+                load_conf
+                PRINTER_MODE="AUTO"
+                save_conf
+                printf "\nPress Enter to return to menu..."
+                read -r _
+                ;;
+            2)
+                load_conf
+                PRINTER_MODE="STAR"
+                save_conf
+                printf "\nPress Enter to return to menu..."
+                read -r _
+                ;;
+            3)
+                load_conf
+                PRINTER_MODE="ESCPOS"
+                save_conf
+                printf "\nPress Enter to return to menu..."
+                read -r _
+                ;;
+            4)
+                load_conf
+                if [ "$STATUS_RECEIPT" = "1" ]; then
+                    STATUS_RECEIPT="0"
+                else
+                    STATUS_RECEIPT="1"
+                fi
+                save_conf
+                printf "\nPress Enter to return to menu..."
+                read -r _
+                ;;
+            5)
+                load_conf
+                print_test_cut
+                printf "\nPress Enter to return to menu..."
+                read -r _
+                ;;
+            0|q|Q)
+                printf "Exiting.\n"
+                exit 0
+                ;;
+            *)
+                printf "${C_RED}Invalid selection.${C_RESET}\n"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
+main "$@"
+EOF
+chmod +x "$WORKDIR/root/set-printer.sh"
+
 # SSH Configuration
 cat << 'EOF' > "$WORKDIR/etc/ssh/sshd_config"
 PermitRootLogin yes
@@ -592,7 +795,7 @@ PasswordAuthentication yes
 Subsystem sftp /usr/lib/ssh/sftp-server
 EOF
 
-# Raw-Print Service (Port 9100 via socat + Auto Star/ESC-POS Cut Receipt)
+# Raw-Print Service (Port 9100 via socat + Configurable Star/ESC-POS Cut Receipt)
 cat << 'EOF' > "$WORKDIR/etc/init.d/rawprint"
 #!/sbin/openrc-run
 name="rawprint"
@@ -613,6 +816,12 @@ start_pre() {
     ln -sf /dev/usb/lp0 /dev/bondrucker
     [ -c /dev/bondrucker ] || return 1
 
+    PRINTER_MODE="AUTO"
+    STATUS_RECEIPT="1"
+    [ -f /etc/printer.conf ] && . /etc/printer.conf
+
+    [ "$STATUS_RECEIPT" = "1" ] || return 0
+
     USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
     VENDOR_ID=$(cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000")
     PRODUCT_ID=$(cat "$USB_DEV_DIR/idProduct" 2>/dev/null || echo "0000")
@@ -626,13 +835,25 @@ start_pre() {
         MODE="WLAN ($SSID)"
     fi
 
-    if [ "$VENDOR_ID" = "0519" ]; then
-        CUT_SEQ="\x1b\x64\x03"
-        EMUL="Star Line"
-    else
-        CUT_SEQ="\x1d\x56\x41\x03"
-        EMUL="ESC/POS"
-    fi
+    case "$PRINTER_MODE" in
+        STAR)
+            CUT_SEQ="\x1b\x64\x03"
+            EMUL="Star Line [forced]"
+            ;;
+        ESCPOS)
+            CUT_SEQ="\x1d\x56\x41\x03"
+            EMUL="ESC/POS [forced]"
+            ;;
+        *)
+            if [ "$VENDOR_ID" = "0519" ]; then
+                CUT_SEQ="\x1b\x64\x03"
+                EMUL="Star Line [auto]"
+            else
+                CUT_SEQ="\x1d\x56\x41\x03"
+                EMUL="ESC/POS [auto]"
+            fi
+            ;;
+    esac
 
     printf "\x1b\x40\n==============================\n" > /dev/bondrucker
     printf "  PRINTSERVER READY\n" >> /dev/bondrucker
@@ -665,8 +886,6 @@ echo "usb/lp0 root:lp 660 */root/printer-hotplug.sh" >> /etc/mdev.conf
 modprobe bcm2835_wdt 2>/dev/null || true
 
 rc-update -u
-rc-service crond start 2>/dev/null || true
-rc-service watchdog start 2>/dev/null || true
 rc-service rawprint start
 EOF
 chmod +x "$WORKDIR/root/setup-printer.sh"
@@ -692,6 +911,7 @@ start() {
         rm -f /media/mmcblk0p1/headless.apkovl.tar.gz
         lbu include /root
         lbu include /etc/init.d/rawprint
+        lbu include /etc/printer.conf
         lbu include /etc/mdev.conf
         lbu include /etc/crontabs
         lbu include /etc/modules
