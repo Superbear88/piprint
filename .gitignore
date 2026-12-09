@@ -1,0 +1,11 @@
+# Offline APK cache & generated Alpine overlays (when building locally in ".")
+cache/
+*.apkovl.tar.gz
+alpine-rpi-*.tar.gz
+
+# OS & Editor files
+.DS_Store
+.metadata_never_index
+Thumbs.db
+*~
+*.swp
