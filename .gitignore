@@ -1,15 +1,16 @@
-# Offline APK cache & generated Alpine overlays (when building locally in ".")
-cache/
-*.apkovl.tar.gz
-alpine-rpi-*.tar.gz
 
 # OS & Editor files
+# Offline APK cache & generated Alpine overlays (when building locally in ".")
+*.apkovl.tar.gz
+*.dmg
+*.img
+*.swp
+*~
 .DS_Store
 .metadata_never_index
 Thumbs.db
-*~
-*.swp
-*.dmg
-*.img
-headless.apkovl.tar.gz
+alpine-rpi-*.tar.gz
 cache/
+cache/installer/target/
+headless.apkovl.tar.gz
+installer-tui/target/
