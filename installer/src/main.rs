@@ -93,8 +93,8 @@ impl InstallerApp {
         let Some(dir) = self.effective_target_dir() else {
             return Some("Select a valid writable SD card / USB mount directory.".into());
         };
-        if !disks::is_writable(&dir) {
-            return Some(format!("Target {} is not writable.", dir.display()));
+        if !dir.is_dir() {
+            return Some(format!("Target {} does not exist.", dir.display()));
         }
         if self.net_mode != NetMode::Ap {
             if self.wifi_ssid.trim().is_empty() {
@@ -128,6 +128,10 @@ impl InstallerApp {
         let Some(target_dir) = self.effective_target_dir() else {
             return;
         };
+        if !disks::is_writable(&target_dir) {
+            self.logs.push(format!("[ERR] Target {} is not writable.", target_dir.display()));
+            return;
+        }
 
         let cfg = BuildConfig {
             target_dir,
@@ -162,24 +166,59 @@ impl InstallerApp {
                 repaint_ctx.request_repaint();
             };
 
-            let run = || -> anyhow::Result<PathBuf> {
-                if cfg.download_base && !overlay::base_image_exists(&cfg.target_dir) {
-                    let tarball = apk::download_and_extract_base(&cfg.target_dir, cfg.arch, |m| send_log(m))?;
-                    send_log(&format!("[OK] Extracted base image: {tarball}"));
-                } else if cfg.download_base {
-                    send_log("[INFO] Alpine base kernel already present on target, skipping download.");
+            let copy_dir_all = |src: &std::path::Path, dst: &std::path::Path| -> anyhow::Result<()> {
+                let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+                while let Some((cur_src, cur_dst)) = stack.pop() {
+                    std::fs::create_dir_all(&cur_dst)?;
+                    for entry in std::fs::read_dir(&cur_src)? {
+                        let entry = entry?;
+                        let ty = entry.file_type()?;
+                        let target_path = cur_dst.join(entry.file_name());
+                        if ty.is_dir() {
+                            stack.push((entry.path(), target_path));
+                        } else {
+                            std::fs::copy(entry.path(), &target_path)?;
+                        }
+                    }
                 }
+                Ok(())
+            };
 
-                let apks = apk::download_offline_apks(&cfg.target_dir, cfg.arch, |m| send_log(m))?;
-                send_log(&format!(
-                    "[OK] Cached {} offline APK packages (socat, busybox-extras & deps).",
-                    apks.len()
-                ));
+            let run = || -> anyhow::Result<PathBuf> {
+                let stage_dir = std::env::temp_dir().join(format!("piprint-stage-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                std::fs::create_dir_all(&stage_dir)?;
 
-                send_log("Assembling headless.apkovl.tar.gz overlay ...");
-                let ovl_path = overlay::build_apkovl(&cfg)?;
-                send_log(&format!("[OK] Built {}", ovl_path.display()));
-                Ok(ovl_path)
+                let res = (|| -> anyhow::Result<PathBuf> {
+                    if cfg.download_base && !overlay::base_image_exists(&cfg.target_dir) {
+                        let tarball =
+                            apk::download_and_extract_base(&stage_dir, cfg.arch, |m| send_log(m))?;
+                        send_log(&format!("[OK] Extracted base image in temp: {tarball}"));
+                    } else if cfg.download_base {
+                        send_log("[INFO] Alpine base kernel already present on target, skipping download.");
+                    }
+
+                    let apks = apk::download_offline_apks(&stage_dir, cfg.arch, |m| send_log(m))?;
+                    send_log(&format!(
+                        "[OK] Cached {} offline APK packages in temp.",
+                        apks.len()
+                    ));
+
+                    send_log("Assembling headless.apkovl.tar.gz overlay in temp ...");
+                    let mut stage_cfg = cfg.clone();
+                    stage_cfg.target_dir = stage_dir.clone();
+                    let _ = overlay::build_apkovl(&stage_cfg)?;
+
+                    send_log(&format!("Copying staged files to {} ...", cfg.target_dir.display()));
+                    copy_dir_all(&stage_dir, &cfg.target_dir)?;
+
+                    let final_ovl = cfg.target_dir.join("headless.apkovl.tar.gz");
+                    send_log(&format!("[OK] Built & copied {}", final_ovl.display()));
+                    Ok(final_ovl)
+                })();
+
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                res
             };
 
             let res = run().map_err(|e| format!("{e:#}"));

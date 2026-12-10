@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -84,7 +84,7 @@ where
     let index_path = cache_dir.join("APKINDEX.tar.gz");
     fs::write(&index_path, &index_bytes)?;
 
-    let gz = GzDecoder::new(&index_bytes[..]);
+    let gz = MultiGzDecoder::new(&index_bytes[..]);
     let mut archive = Archive::new(gz);
     let mut index_text = String::new();
 
@@ -222,7 +222,7 @@ where
     let resp = ureq::get(&tar_url)
         .call()
         .with_context(|| format!("Failed to download {tar_url}"))?;
-    let gz = GzDecoder::new(resp.into_reader());
+    let gz = MultiGzDecoder::new(resp.into_reader());
     let mut archive = Archive::new(gz);
 
     log(&format!("Extracting {tarball_name} to {} ...", target_dir.display()));

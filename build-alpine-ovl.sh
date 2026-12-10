@@ -286,7 +286,10 @@ network={
     ssid="$HOSTNAME-Setup"
     mode=2
     frequency=2437
+    proto=RSN
     key_mgmt=WPA-PSK
+    pairwise=CCMP
+    group=CCMP
     psk="$ROOT_PW"
 }
 EOF
