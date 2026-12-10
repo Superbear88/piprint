@@ -175,7 +175,7 @@ for block in data.strip().split("\n\n"):
         provides.setdefault(pname, pkg)
 
 # Resolve socat + busybox-extras + all transitive dependencies from APKINDEX
-queue = ["socat", "busybox-extras"]
+queue = ["socat", "busybox-extras", "dnsmasq"]
 resolved = set()
 while queue:
     cur = queue.pop(0)
@@ -255,6 +255,7 @@ openssh
 wpa_supplicant
 socat
 busybox-extras
+dnsmasq
 EOF
 
 # Network Interface & WPA Supplicant Configs
@@ -295,13 +296,15 @@ network={
 EOF
 chmod 600 "$WORKDIR/etc/wpa_supplicant/ap.conf"
 
-cat << 'EOF' > "$WORKDIR/etc/udhcpd.conf"
-start 192.168.4.10
-end 192.168.4.50
-interface wlan0
-option subnet 255.255.255.0
-option router 192.168.4.1
-option lease 86400
+cat << 'EOF' > "$WORKDIR/etc/dnsmasq.conf"
+port=0
+interface=wlan0
+user=root
+bind-dynamic
+dhcp-authoritative
+dhcp-range=192.168.4.10,192.168.4.50,255.255.255.0,24h
+dhcp-option=3,192.168.4.1
+dhcp-leasefile=/tmp/dnsmasq.leases
 EOF
 
 # Wi-Fi Manager Script (Default: DHCP, Fallback: 192.168.4.1 AP)
@@ -316,7 +319,7 @@ while [ ! -d /sys/class/net/wlan0 ] && [ "$w" -lt 15 ]; do
 done
 
 ip link set wlan0 up
-killall wpa_supplicant udhcpd udhcpc 2>/dev/null || true
+killall wpa_supplicant dnsmasq udhcpd udhcpc 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
 
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/client.conf
@@ -338,11 +341,11 @@ fi
 
 killall wpa_supplicant 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
-ip addr flush dev wlan0
-ip addr add 192.168.4.1/24 dev wlan0
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ap.conf
-touch /var/lib/misc/udhcpd.leases
-udhcpd /etc/udhcpd.conf
+sleep 2
+ip addr flush dev wlan0
+ip addr replace 192.168.4.1/24 dev wlan0
+if [ -x /usr/sbin/dnsmasq ]; then start-stop-daemon --start --background --exec /usr/sbin/dnsmasq -- --keep-in-foreground --conf-file=/etc/dnsmasq.conf; fi
 EOF
 chmod +x "$WORKDIR/root/wifi-fallback.sh"
 
@@ -455,13 +458,38 @@ while [ ! -d /sys/class/net/wlan0 ] && [ "$w" -lt 15 ]; do
 done
 
 ip link set wlan0 up
-killall wpa_supplicant udhcpd udhcpc 2>/dev/null || true
+killall wpa_supplicant dnsmasq udhcpd udhcpc 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
-ip addr flush dev wlan0
-ip addr add 192.168.4.1/24 dev wlan0
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ap.conf
-touch /var/lib/misc/udhcpd.leases
-udhcpd /etc/udhcpd.conf
+sleep 2
+ip addr flush dev wlan0
+ip addr replace 192.168.4.1/24 dev wlan0
+if [ -x /usr/sbin/dnsmasq ]; then start-stop-daemon --start --background --exec /usr/sbin/dnsmasq -- --keep-in-foreground --conf-file=/etc/dnsmasq.conf; fi
+if [ ! -f /tmp/ap-qr-printed ] && [ -r /etc/wpa_supplicant/ap.conf ]; then
+    (
+        w=0
+        while [ ! -c /dev/usb/lp0 ] && [ "$w" -lt 20 ]; do sleep 1; w=$((w + 1)); done
+        [ -c /dev/usb/lp0 ] || exit 0
+        touch /tmp/ap-qr-printed
+        awk -F'"' '
+            /ssid=/ { ssid=$2 }
+            /psk=/  { psk=$2 }
+            END {
+                if (ssid == "") exit
+                es = ssid; gsub(/[\\;:" ]/, "\\&", es)
+                ep = psk;  gsub(/[\\;:" ]/, "\\&", ep)
+                pay = "WIFI:T:WPA;S:" es ";P:" ep ";;"
+                l = length(pay) + 3
+                pl = sprintf("%c", l % 256)
+                ph = sprintf("%c", int(l / 256))
+                printf "\033@\033a\001\033!\020piprint Setup-AP\033!\000\n\n"
+                printf "\035(k\004\0001A2\000\035(k\003\0001C\006\035(k\003\0001E1"
+                printf "\035(k%s%s1P0%s\035(k\003\0001Q0\n\n", pl, ph, pay
+                printf "\033a\000WLAN: %s\nPass: %s\nWeb:  http://192.168.4.1\n\n\n\n\035V\002\000", ssid, psk
+            }
+        ' /etc/wpa_supplicant/ap.conf > /dev/usb/lp0 2>/dev/null || true
+    ) &
+fi
 INNER_AP
         chmod +x "$WIFI_SCRIPT"
         return 0
@@ -478,7 +506,7 @@ while [ ! -d /sys/class/net/wlan0 ] && [ "$w" -lt 15 ]; do
 done
 
 ip link set wlan0 up
-killall wpa_supplicant udhcpd udhcpc 2>/dev/null || true
+killall wpa_supplicant dnsmasq udhcpd udhcpc 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
 
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/client.conf
@@ -517,11 +545,36 @@ INNER_STATIC
 
 killall wpa_supplicant 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
-ip addr flush dev wlan0
-ip addr add 192.168.4.1/24 dev wlan0
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ap.conf
-touch /var/lib/misc/udhcpd.leases
-udhcpd /etc/udhcpd.conf
+sleep 2
+ip addr flush dev wlan0
+ip addr replace 192.168.4.1/24 dev wlan0
+if [ -x /usr/sbin/dnsmasq ]; then start-stop-daemon --start --background --exec /usr/sbin/dnsmasq -- --keep-in-foreground --conf-file=/etc/dnsmasq.conf; fi
+if [ ! -f /tmp/ap-qr-printed ] && [ -r /etc/wpa_supplicant/ap.conf ]; then
+    (
+        w=0
+        while [ ! -c /dev/usb/lp0 ] && [ "$w" -lt 20 ]; do sleep 1; w=$((w + 1)); done
+        [ -c /dev/usb/lp0 ] || exit 0
+        touch /tmp/ap-qr-printed
+        awk -F'"' '
+            /ssid=/ { ssid=$2 }
+            /psk=/  { psk=$2 }
+            END {
+                if (ssid == "") exit
+                es = ssid; gsub(/[\\;:" ]/, "\\&", es)
+                ep = psk;  gsub(/[\\;:" ]/, "\\&", ep)
+                pay = "WIFI:T:WPA;S:" es ";P:" ep ";;"
+                l = length(pay) + 3
+                pl = sprintf("%c", l % 256)
+                ph = sprintf("%c", int(l / 256))
+                printf "\033@\033a\001\033!\020piprint Setup-AP\033!\000\n\n"
+                printf "\035(k\004\0001A2\000\035(k\003\0001C\006\035(k\003\0001E1"
+                printf "\035(k%s%s1P0%s\035(k\003\0001Q0\n\n", pl, ph, pay
+                printf "\033a\000WLAN: %s\nPass: %s\nWeb:  http://192.168.4.1\n\n\n\n\035V\002\000", ssid, psk
+            }
+        ' /etc/wpa_supplicant/ap.conf > /dev/usb/lp0 2>/dev/null || true
+    ) &
+fi
 INNER_TAIL
     chmod +x "$WIFI_SCRIPT"
 }
@@ -1409,7 +1462,12 @@ mkdir -p /media/mmcblk0p1/cache
 rm -rf /etc/apk/cache
 ln -s /media/mmcblk0p1/cache /etc/apk/cache
 
-apk add --no-network --allow-untrusted /media/mmcblk0p1/cache/*.apk
+rm -f /media/mmcblk0p1/cache/._* /media/mmcblk0p1/cache/*.[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].apk
+apk add --no-network --allow-untrusted --repositories-file /dev/null /media/mmcblk0p1/cache/[a-z0-9]*.apk || {
+    for pkg in /media/mmcblk0p1/cache/[a-z0-9]*.apk; do
+        apk add --no-network --allow-untrusted --repositories-file /dev/null "$pkg" 2>/dev/null || true
+    done
+}
 
 sed -i '/usb\/lp0/d' /etc/mdev.conf 2>/dev/null || true
 echo "usb/lp0 root:lp 660 */root/printer-hotplug.sh" >> /etc/mdev.conf
@@ -1417,8 +1475,15 @@ echo "usb/lp0 root:lp 660 */root/printer-hotplug.sh" >> /etc/mdev.conf
 modprobe bcm2835_wdt 2>/dev/null || true
 
 rc-update -u
-rc-service miniweb start
-rc-service rawprint start
+rc-service miniweb restart || true
+rc-service rawprint restart || true
+if grep -q '^# MODE=AP' /root/wifi-fallback.sh 2>/dev/null && [ -x /etc/init.d/dnsmasq ]; then
+    rc-update add dnsmasq default
+    rc-service dnsmasq restart
+fi
+if grep -q '^# MODE=AP' /root/wifi-fallback.sh 2>/dev/null && [ -x /usr/sbin/dnsmasq ] && ! pgrep -x dnsmasq >/dev/null 2>&1; then
+    start-stop-daemon --start --background --exec /usr/sbin/dnsmasq -- --keep-in-foreground --conf-file=/etc/dnsmasq.conf
+fi
 EOF
 chmod +x "$WORKDIR/root/setup-printer.sh"
 

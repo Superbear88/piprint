@@ -78,14 +78,14 @@ while [ ! -d /sys/class/net/wlan0 ] && [ "$w" -lt 15 ]; do
 done
 
 ip link set wlan0 up
-killall wpa_supplicant udhcpd udhcpc 2>/dev/null || true
+killall wpa_supplicant dnsmasq udhcpd udhcpc 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
-ip addr flush dev wlan0
-ip addr add 192.168.4.1/24 dev wlan0
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ap.conf
-touch /var/lib/misc/udhcpd.leases
-udhcpd /etc/udhcpd.conf
-"#
+sleep 2
+ip addr flush dev wlan0
+ip addr replace 192.168.4.1/24 dev wlan0
+if [ -x /usr/sbin/dnsmasq ]; then start-stop-daemon --start --background --exec /usr/sbin/dnsmasq -- --keep-in-foreground --conf-file=/etc/dnsmasq.conf; fi
+" + r#""#
         .to_string(),
         NetMode::Dhcp => r#"#!/bin/sh
 set -e
@@ -97,7 +97,7 @@ while [ ! -d /sys/class/net/wlan0 ] && [ "$w" -lt 15 ]; do
 done
 
 ip link set wlan0 up
-killall wpa_supplicant udhcpd udhcpc 2>/dev/null || true
+killall wpa_supplicant dnsmasq udhcpd udhcpc 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
 
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/client.conf
@@ -119,11 +119,11 @@ fi
 
 killall wpa_supplicant 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
-ip addr flush dev wlan0
-ip addr add 192.168.4.1/24 dev wlan0
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ap.conf
-touch /var/lib/misc/udhcpd.leases
-udhcpd /etc/udhcpd.conf
+sleep 2
+ip addr flush dev wlan0
+ip addr replace 192.168.4.1/24 dev wlan0
+if [ -x /usr/sbin/dnsmasq ]; then start-stop-daemon --start --background --exec /usr/sbin/dnsmasq -- --keep-in-foreground --conf-file=/etc/dnsmasq.conf; fi
 "#
         .to_string(),
         NetMode::Static => format!(
@@ -137,7 +137,7 @@ while [ ! -d /sys/class/net/wlan0 ] && [ "$w" -lt 15 ]; do
 done
 
 ip link set wlan0 up
-killall wpa_supplicant udhcpd udhcpc 2>/dev/null || true
+killall wpa_supplicant dnsmasq udhcpd udhcpc 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
 
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/client.conf
@@ -162,11 +162,11 @@ fi
 
 killall wpa_supplicant 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
-ip addr flush dev wlan0
-ip addr add 192.168.4.1/24 dev wlan0
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ap.conf
-touch /var/lib/misc/udhcpd.leases
-udhcpd /etc/udhcpd.conf
+sleep 2
+ip addr flush dev wlan0
+ip addr replace 192.168.4.1/24 dev wlan0
+if [ -x /usr/sbin/dnsmasq ]; then start-stop-daemon --start --background --exec /usr/sbin/dnsmasq -- --keep-in-foreground --conf-file=/etc/dnsmasq.conf; fi
 "#,
             cfg.static_ip, cfg.gateway, cfg.gateway
         ),
@@ -202,7 +202,7 @@ pub fn build_apkovl(cfg: &BuildConfig) -> Result<std::path::PathBuf> {
     append_file(
         &mut tar,
         "etc/apk/world",
-        b"alpine-base\nopenssh\nwpa_supplicant\nsocat\nbusybox-extras\n",
+        b"alpine-base\nopenssh\nwpa_supplicant\nsocat\nbusybox-extras\ndnsmasq\n",
         0o644,
     )?;
 
@@ -227,8 +227,8 @@ pub fn build_apkovl(cfg: &BuildConfig) -> Result<std::path::PathBuf> {
 
     append_file(
         &mut tar,
-        "etc/udhcpd.conf",
-        b"start 192.168.4.10\nend 192.168.4.50\ninterface wlan0\noption subnet 255.255.255.0\noption router 192.168.4.1\noption lease 86400\n",
+        "etc/dnsmasq.conf",
+        b"port=0\ninterface=wlan0\nuser=root\nbind-dynamic\ndhcp-authoritative\ndhcp-range=192.168.4.10,192.168.4.50,255.255.255.0,24h\ndhcp-option=3,192.168.4.1\ndhcp-leasefile=/tmp/dnsmasq.leases\n",
         0o644,
     )?;
 
@@ -258,6 +258,7 @@ pub fn build_apkovl(cfg: &BuildConfig) -> Result<std::path::PathBuf> {
         .replace("mmcblk0p1", lbu_media)
         .replace("bcm2835_wdt", cfg.arch.watchdog_module());
     append_file(&mut tar, "root/setup-printer.sh", setup_sh.as_bytes(), 0o755)?;
+    append_file(&mut tar, "root/print-wifi-qr.sh", include_bytes!("assets/print-wifi-qr.sh"), 0o755)?;
 
     let firstboot_sh = include_str!("assets/firstboot-printer").replace("mmcblk0p1", lbu_media);
     append_file(&mut tar, "etc/init.d/firstboot-printer", firstboot_sh.as_bytes(), 0o755)?;

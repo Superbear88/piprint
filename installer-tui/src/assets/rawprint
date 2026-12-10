@@ -30,6 +30,7 @@ start_pre() {
     HOST=$(hostname)
 
     if [ "$IP_ADDR" = "192.168.4.1" ]; then
+        return 0
         MODE="SETUP-AP (${HOST}-Setup)"
     else
         SSID=$(grep -m1 'ssid=' /etc/wpa_supplicant/client.conf | cut -d'"' -f2)

@@ -59,13 +59,13 @@ while [ ! -d /sys/class/net/wlan0 ] && [ "$w" -lt 15 ]; do
 done
 
 ip link set wlan0 up
-killall wpa_supplicant udhcpd udhcpc 2>/dev/null || true
+killall wpa_supplicant dnsmasq udhcpd udhcpc 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
-ip addr flush dev wlan0
-ip addr add 192.168.4.1/24 dev wlan0
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ap.conf
-touch /var/lib/misc/udhcpd.leases
-udhcpd /etc/udhcpd.conf
+sleep 2
+ip addr flush dev wlan0
+ip addr replace 192.168.4.1/24 dev wlan0
+if [ -x /usr/sbin/dnsmasq ]; then start-stop-daemon --start --background --exec /usr/sbin/dnsmasq -- --keep-in-foreground --conf-file=/etc/dnsmasq.conf; fi
 INNER_AP
         chmod +x "$WIFI_SCRIPT"
         return 0
@@ -82,7 +82,7 @@ while [ ! -d /sys/class/net/wlan0 ] && [ "$w" -lt 15 ]; do
 done
 
 ip link set wlan0 up
-killall wpa_supplicant udhcpd udhcpc 2>/dev/null || true
+killall wpa_supplicant dnsmasq udhcpd udhcpc 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
 
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/client.conf
@@ -121,11 +121,36 @@ INNER_STATIC
 
 killall wpa_supplicant 2>/dev/null || true
 rm -f /var/run/wpa_supplicant/wlan0
-ip addr flush dev wlan0
-ip addr add 192.168.4.1/24 dev wlan0
 wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/ap.conf
-touch /var/lib/misc/udhcpd.leases
-udhcpd /etc/udhcpd.conf
+sleep 2
+ip addr flush dev wlan0
+ip addr replace 192.168.4.1/24 dev wlan0
+if [ -x /usr/sbin/dnsmasq ]; then start-stop-daemon --start --background --exec /usr/sbin/dnsmasq -- --keep-in-foreground --conf-file=/etc/dnsmasq.conf; fi
+if [ ! -f /tmp/ap-qr-printed ] && [ -r /etc/wpa_supplicant/ap.conf ]; then
+    (
+        w=0
+        while [ ! -c /dev/usb/lp0 ] && [ "$w" -lt 20 ]; do sleep 1; w=$((w + 1)); done
+        [ -c /dev/usb/lp0 ] || exit 0
+        touch /tmp/ap-qr-printed
+        awk -F'"' '
+            /ssid=/ { ssid=$2 }
+            /psk=/  { psk=$2 }
+            END {
+                if (ssid == "") exit
+                es = ssid; gsub(/[\\;:" ]/, "\\&", es)
+                ep = psk;  gsub(/[\\;:" ]/, "\\&", ep)
+                pay = "WIFI:T:WPA;S:" es ";P:" ep ";;"
+                l = length(pay) + 3
+                pl = sprintf("%c", l % 256)
+                ph = sprintf("%c", int(l / 256))
+                printf "\033@\033a\001\033!\020piprint Setup-AP\033!\000\n\n"
+                printf "\035(k\004\0001A2\000\035(k\003\0001C\006\035(k\003\0001E1"
+                printf "\035(k%s%s1P0%s\035(k\003\0001Q0\n\n", pl, ph, pay
+                printf "\033a\000WLAN: %s\nPass: %s\nWeb:  http://192.168.4.1\n\n\n\n\035V\002\000", ssid, psk
+            }
+        ' /etc/wpa_supplicant/ap.conf > /dev/usb/lp0 2>/dev/null || true
+    ) &
+fi
 INNER_TAIL
     chmod +x "$WIFI_SCRIPT"
 }

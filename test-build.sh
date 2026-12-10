@@ -86,7 +86,7 @@ REQUIRED_FILES=(
     "etc/network/interfaces"
     "etc/wpa_supplicant/client.conf"
     "etc/wpa_supplicant/ap.conf"
-    "etc/udhcpd.conf"
+    "etc/dnsmasq.conf"
     "etc/ssh/sshd_config"
     "etc/init.d/rawprint"
     "etc/init.d/miniweb"

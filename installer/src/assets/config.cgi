@@ -100,6 +100,14 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
                 fi
             fi
             ;;
+        print_qr)
+            if [ -x /root/print-wifi-qr.sh ]; then
+                /root/print-wifi-qr.sh --force >/dev/null 2>&1 &
+                MSG="Setup Wi-Fi QR receipt sent to printer."
+            else
+                ERR="print-wifi-qr.sh not found."
+            fi
+            ;;
         apply_network)
             (sleep 1; "$WIFI_SCRIPT" >/dev/null 2>&1; rc-service rawprint restart >/dev/null 2>&1 || true) &
             MSG="Reconfiguring wlan0 now. Reconnect via POS Wi-Fi or Setup AP (http://192.168.4.1/)."
@@ -267,6 +275,7 @@ cat << HTMLEOF
       <div class="row">
         <button type="submit" name="action" value="save_network">Save Wi-Fi &amp; Network</button>
         <button type="submit" name="action" value="apply_network" class="warn">Apply Network Now</button>
+        <button type="submit" name="action" value="print_qr" class="sec">Print Setup Wi-Fi QR</button>
       </div>
     </form>
   </div>

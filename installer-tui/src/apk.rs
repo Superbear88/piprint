@@ -140,7 +140,7 @@ where
         }
     }
 
-    let mut queue = VecDeque::from(["socat".to_string(), "busybox-extras".to_string()]);
+    let mut queue = VecDeque::from(["socat".to_string(), "busybox-extras".to_string(), "dnsmasq".to_string()]);
     let mut resolved = HashSet::new();
 
     while let Some(cur) = queue.pop_front() {

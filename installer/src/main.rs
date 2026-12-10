@@ -222,6 +222,18 @@ impl InstallerApp {
             };
 
             let res = run().map_err(|e| format!("{e:#}"));
+    // macOS AppleDouble-Metadatendateien (._*) auf FAT32 bereinigen
+    for dir in [cfg.target_dir.clone(), cfg.target_dir.join("cache")] {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with("._") {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
             let _ = tx.send(WorkerMsg::Done(res));
             repaint_ctx.request_repaint();
         });
@@ -279,7 +291,7 @@ impl eframe::App for InstallerApp {
                         });
                     } else if self.mounts.is_empty() {
                         ui.colored_label(
-                            egui::Color32::YELLOW,
+                            egui::Color32::from_rgb(180, 95, 0),
                             "No removable FAT32 mount found under /Volumes, /media, or /mnt. Insert SD card or enable 'Custom folder'.",
                         );
                     } else {

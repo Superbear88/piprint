@@ -1,6 +1,6 @@
 [package]
 name = "piprint-tui"
-version = "0.1.0"
+version = "1.0.2"
 edition = "2021"
 description = "Zero-GUI terminal installer (Ratatui) for Alpine Headless Raw Printserver (macOS, Linux, Alpine musl)"
 
