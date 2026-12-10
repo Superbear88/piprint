@@ -124,21 +124,3 @@ chmod +x emulate-container.sh
 * **Raw TCP Port:** `localhost:9100` (test with `printf 'Hello POS\n' | nc -w 1 localhost 9100`)
 * **Cleanup:** `docker rm -f printpi-sim`
 
----
-
-## Initializing a New Git Repository
-
-```bash
-git init
-cat << 'EOF' > .gitignore
-*.dmg
-*.img
-headless.apkovl.tar.gz
-cache/
-boot/
-installer/target/
-installer-tui/target/
-EOF
-git add .
-git commit -m "Initial commit: Alpine headless printserver with Rust TUI & GUI installers"
-```
