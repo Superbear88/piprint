@@ -3,6 +3,8 @@ name: Build & Test piprint
 on:
   push:
     branches: [main, master]
+    tags:
+      - 'v*'
   pull_request:
   workflow_dispatch:
 
@@ -60,11 +62,15 @@ jobs:
         if: matrix.use_zig
         working-directory: installer-tui
         run: cargo zigbuild --release --target ${{ matrix.target }}
+      - name: Stage TUI artifact
+        run: |
+          cp installer-tui/target/${{ matrix.target }}/release/piprint-tui ${{ matrix.artifact }}
+          chmod +x ${{ matrix.artifact }}
       - name: Upload TUI artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: installer-tui/target/${{ matrix.target }}/release/piprint-tui
+          path: ${{ matrix.artifact }}
 
   build-rust-gui-installer:
     name: Build Desktop GUI Installer (${{ matrix.target }})
@@ -118,8 +124,36 @@ jobs:
         if: matrix.use_zig
         working-directory: installer
         run: cargo zigbuild --release --target ${{ matrix.target }}
+      - name: Stage GUI artifact
+        run: |
+          cp installer/target/${{ matrix.target }}/release/piprint-installer ${{ matrix.artifact }}
+          chmod +x ${{ matrix.artifact }}
       - name: Upload GUI artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: installer/target/${{ matrix.target }}/release/piprint-installer
+          path: ${{ matrix.artifact }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [shell-overlay-test, build-rust-tui-installer, build-rust-gui-installer]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: sha256sum piprint-* > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
