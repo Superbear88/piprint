@@ -13,7 +13,7 @@ jobs:
     name: Verify Shell Builder & Overlay Scripts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Run fast dry-run build & POSIX syntax check
         run: |
           chmod +x build-alpine-ovl.sh test-build.sh
@@ -44,7 +44,7 @@ jobs:
             use_zig: false
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -67,7 +67,7 @@ jobs:
           cp installer-tui/target/${{ matrix.target }}/release/piprint-tui ${{ matrix.artifact }}
           chmod +x ${{ matrix.artifact }}
       - name: Upload TUI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
@@ -106,7 +106,7 @@ jobs:
             is_macos: true
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -168,7 +168,7 @@ jobs:
           codesign --force --deep --sign - "$APP_DIR"
           ditto -c -k --keepParent "$APP_DIR" "${{ matrix.artifact }}"
       - name: Upload GUI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
@@ -182,7 +182,7 @@ jobs:
       contents: write
     steps:
       - name: Download all built artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
