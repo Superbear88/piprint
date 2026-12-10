@@ -1,0 +1,100 @@
+#!/sbin/openrc-run
+name="rawprint"
+command="/usr/bin/socat"
+command_args="TCP-LISTEN:9100,fork,reuseaddr GOPEN:/dev/bondrucker"
+command_background="yes"
+pidfile="/run/rawprint.pid"
+depend() {
+    need net localmount
+}
+start_pre() {
+    i=0
+    while [ ! -c /dev/usb/lp0 ] && [ "$i" -lt 15 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    [ -c /dev/usb/lp0 ] || return 1
+    ln -sf /dev/usb/lp0 /dev/bondrucker
+    [ -c /dev/bondrucker ] || return 1
+
+    PRINTER_MODE="AUTO"
+    STATUS_RECEIPT="1"
+    [ -f /etc/printer.conf ] && . /etc/printer.conf
+
+    [ "$STATUS_RECEIPT" = "1" ] || return 0
+
+    USB_DEV_DIR=$(readlink -f /sys/class/usbmisc/lp0/device/.. 2>/dev/null || true)
+    VENDOR_ID=$(cat "$USB_DEV_DIR/idVendor" 2>/dev/null || echo "0000")
+    PRODUCT_ID=$(cat "$USB_DEV_DIR/idProduct" 2>/dev/null || echo "0000")
+    IP_ADDR=$(ip -4 -o addr show wlan0 | awk '{print $4}' | cut -d/ -f1)
+    HOST=$(hostname)
+
+    if [ "$IP_ADDR" = "192.168.4.1" ]; then
+        MODE="SETUP-AP (${HOST}-Setup)"
+    else
+        SSID=$(grep -m1 'ssid=' /etc/wpa_supplicant/client.conf | cut -d'"' -f2)
+        MODE="WLAN ($SSID)"
+    fi
+
+    case "$PRINTER_MODE" in
+        STAR)
+            EFF_LANG="STAR"
+            EMUL="Star Line [forced]"
+            ;;
+        ESCPOS)
+            EFF_LANG="ESCPOS"
+            EMUL="ESC/POS [forced]"
+            ;;
+        ZPL)
+            EFF_LANG="ZPL"
+            EMUL="ZPL [forced]"
+            ;;
+        EPL)
+            EFF_LANG="EPL"
+            EMUL="EPL2 [forced]"
+            ;;
+        *)
+            case "$VENDOR_ID" in
+                0519)
+                    EFF_LANG="STAR"
+                    EMUL="Star Line [auto]"
+                    ;;
+                0a5f)
+                    EFF_LANG="ZPL"
+                    EMUL="ZPL [auto]"
+                    ;;
+                *)
+                    EFF_LANG="ESCPOS"
+                    EMUL="ESC/POS [auto]"
+                    ;;
+            esac
+            ;;
+    esac
+
+    case "$EFF_LANG" in
+        ZPL)
+            printf "^XA\n^CI28\n^FO30,25^A0N,30,30^FDPRINTSERVER READY^FS\n^FO30,62^GB380,2,2^FS\n^FO30,76^A0N,22,22^FDHost: %s^FS\n^FO30,104^A0N,22,22^FDNet:  %s^FS\n^FO30,132^A0N,22,22^FDIP:   %s^FS\n^FO30,160^A0N,22,22^FDPort: 9100 (%s)^FS\n^FO30,188^A0N,22,22^FDUSB:  %s:%s^FS\n^XZ\n" \
+                "$HOST" "$MODE" "${IP_ADDR:-No IP}" "$EMUL" "$VENDOR_ID" "$PRODUCT_ID" > /dev/bondrucker
+            ;;
+        EPL)
+            printf "\nN\nA30,20,0,3,1,1,N,\"PRINTSERVER READY\"\nLO30,55,380,2\nA30,70,0,2,1,1,N,\"Host: %s\"\nA30,95,0,2,1,1,N,\"Net:  %s\"\nA30,120,0,2,1,1,N,\"IP:   %s\"\nA30,145,0,2,1,1,N,\"Port: 9100 (%s)\"\nA30,170,0,2,1,1,N,\"USB:  %s:%s\"\nP1\n" \
+                "$HOST" "$MODE" "${IP_ADDR:-No IP}" "$EMUL" "$VENDOR_ID" "$PRODUCT_ID" > /dev/bondrucker
+            ;;
+        *)
+            if [ "$EFF_LANG" = "STAR" ]; then
+                CUT_SEQ="\x1b\x64\x03"
+            else
+                CUT_SEQ="\x1d\x56\x41\x03"
+            fi
+            printf "\x1b\x40\n==============================\n" > /dev/bondrucker
+            printf "  PRINTSERVER READY\n" >> /dev/bondrucker
+            printf "==============================\n" >> /dev/bondrucker
+            printf "Host: %s\n" "$HOST" >> /dev/bondrucker
+            printf "Net:  %s\n" "$MODE" >> /dev/bondrucker
+            printf "IP:   %s\n" "${IP_ADDR:-No IP}" >> /dev/bondrucker
+            printf "Port: 9100 (%s)\n" "$EMUL" >> /dev/bondrucker
+            printf "USB:  %s:%s\n" "$VENDOR_ID" "$PRODUCT_ID" >> /dev/bondrucker
+            printf "==============================\n\n\n\n%b" "$CUT_SEQ" >> /dev/bondrucker
+            ;;
+    esac
+}

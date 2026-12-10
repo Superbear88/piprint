@@ -1,0 +1,9 @@
+#!/sbin/openrc-run
+name="miniweb"
+command="/usr/sbin/httpd"
+command_args="-f -p 80 -h /var/www -c /etc/httpd.conf -r Printserver-Admin"
+command_background="yes"
+pidfile="/run/miniweb.pid"
+depend() {
+    need net localmount
+}
