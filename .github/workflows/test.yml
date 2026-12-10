@@ -83,22 +83,27 @@ jobs:
             target: x86_64-unknown-linux-gnu
             artifact: piprint-gui-linux-x86_64
             use_zig: false
+            is_macos: false
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             artifact: piprint-gui-alpine-musl-x86_64
             use_zig: true
+            is_macos: false
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             artifact: piprint-gui-alpine-musl-aarch64
             use_zig: true
+            is_macos: false
           - os: macos-latest
             target: aarch64-apple-darwin
-            artifact: piprint-gui-macos-aarch64
+            artifact: piprint-gui-macos-aarch64.app.zip
             use_zig: false
+            is_macos: true
           - os: macos-latest
             target: x86_64-apple-darwin
-            artifact: piprint-gui-macos-x86_64
+            artifact: piprint-gui-macos-x86_64.app.zip
             use_zig: false
+            is_macos: true
 
     steps:
       - uses: actions/checkout@v4
@@ -124,10 +129,44 @@ jobs:
         if: matrix.use_zig
         working-directory: installer
         run: cargo zigbuild --release --target ${{ matrix.target }}
-      - name: Stage GUI artifact
+      - name: Stage Linux GUI artifact
+        if: ${{ !matrix.is_macos }}
         run: |
           cp installer/target/${{ matrix.target }}/release/piprint-installer ${{ matrix.artifact }}
           chmod +x ${{ matrix.artifact }}
+      - name: Package macOS .app bundle (.zip)
+        if: matrix.is_macos
+        run: |
+          APP_DIR="Alpine Printserver.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp installer/target/${{ matrix.target }}/release/piprint-installer "$APP_DIR/Contents/MacOS/piprint-installer"
+          chmod +x "$APP_DIR/Contents/MacOS/piprint-installer"
+          cat << 'PLIST' > "$APP_DIR/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Alpine Printserver</string>
+            <key>CFBundleDisplayName</key>
+            <string>Alpine Printserver</string>
+            <key>CFBundleIdentifier</key>
+            <string>at.esel-it.piprint-installer</string>
+            <key>CFBundleVersion</key>
+            <string>1.0.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>1.0.0</string>
+            <key>CFBundleExecutable</key>
+            <string>piprint-installer</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+          codesign --force --deep --sign - "$APP_DIR"
+          ditto -c -k --keepParent "$APP_DIR" "${{ matrix.artifact }}"
       - name: Upload GUI artifact
         uses: actions/upload-artifact@v4
         with:
