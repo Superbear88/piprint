@@ -16,7 +16,6 @@ flate2 = "1.0"
 tar = "0.4"
 anyhow = "1.0"
 sysinfo = "0.32"
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
 
 [profile.release]
 opt-level = "z"

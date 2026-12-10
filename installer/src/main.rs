@@ -236,11 +236,7 @@ impl eframe::App for InstallerApp {
                                     .hint_text("/Volumes/BOOT or /media/sdcard")
                                     .desired_width(380.0),
                             );
-                            if ui.button("Browse…").clicked() {
-                                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                    self.custom_path = folder.display().to_string();
-                                }
-                            }
+
                         });
                     } else if self.mounts.is_empty() {
                         ui.colored_label(
