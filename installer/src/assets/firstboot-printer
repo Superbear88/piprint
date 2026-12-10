@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+depend() {
+    need networking localmount
+    before sshd rawprint miniweb
+}
+start() {
+    . /root/printpi-lib.sh
+    if [ -f /root/.init_pw ]; then
+        chpasswd -c SHA512 < /root/.init_pw
+        rm -f /root/.init_pw
+        sync_httpd_auth
+    fi
+
+    if /root/setup-printer.sh; then
+        ssh-keygen -A
+        mount -o remount,rw /media/mmcblk0p1 2>/dev/null || true
+        rc-update del firstboot-printer default
+        rm -f /etc/init.d/firstboot-printer
+        rm -f /media/mmcblk0p1/headless.apkovl.tar.gz
+        commit_all_lbu
+        eend 0
+    else
+        eend 1
+    fi
+}
