@@ -15,6 +15,7 @@ Zero-maintenance, 100% offline-bootable raw TCP printserver (Port `9100`, HP Jet
   1. **Rust Terminal TUI (`installer-tui/`):** Zero-dependency `ratatui` binary (~2.5 MB static `musl` executable) that runs in any terminal or SSH session on **Alpine Linux (`x86_64`/`aarch64`), Debian/Ubuntu, and macOS** without X11/Wayland/OpenGL.
   2. **Rust Desktop GUI (`installer/`):** Native `eframe`/`egui` graphical wizard for **macOS (Apple Silicon & Intel), Linux (`x86_64`), and Alpine Linux (`musl`)**.
   3. **POSIX/Bash CLI Builder (`build-alpine-ovl.sh`):** Zero-compile interactive shell builder for macOS and Linux.
+- **Automatic Setup-AP Wi-Fi QR Receipt:** On first boot in Setup-AP mode (`<Hostname>-Setup` @ `192.168.4.1`), `piprint` automatically prints a 1-bit raster ESC/POS Wi-Fi QR code receipt with SSID, password, Web-UI URL, and paper cut. Can be reprinted anytime via the **Print Setup Wi-Fi QR** button in the Web UI (`/cgi-bin/config.cgi`).
 - **Multi-Architecture Printserver Targets:**
   - **`aarch64`:** Raspberry Pi Zero 2 W, Pi 3, Pi 4, Pi 5 (`LBU_MEDIA=mmcblk0p1`, `bcm2835_wdt` hardware watchdog).
   - **`x86_64`:** 64-bit Mini-PCs, Thin Clients, and USB boot sticks (`LBU_MEDIA=sda1`, `softdog` watchdog).
@@ -56,7 +57,7 @@ Ready-to-run release binaries for **macOS (Apple Silicon & Intel)** and **Linux 
 ### SD Card & Setup AP Notes
 - Format the SD card / USB drive as **FAT32 (MBR)**.
 - Choose a **Root / AP password with at least 8 characters** (enforced for WPA2-PSK compliance).
-- If no client Wi-Fi is reachable within 20 seconds on first boot, the device starts its **WPA2-AES** hotspot (`<Hostname>-Setup`, password = your root password) and assigns client IPs via `udhcpd` (`192.168.4.10–192.168.4.50`, gateway `192.168.4.1`).
+- If no client Wi-Fi is reachable within 20 seconds on first boot, the device starts its **WPA2-AES** hotspot (`<Hostname>-Setup`, password = your root password), assigns client IPs via `dnsmasq` (`192.168.4.10–192.168.4.50`, gateway `192.168.4.1`), and automatically prints a raster ESC/POS Wi-Fi QR code receipt for instant mobile connection.
 
 ---
 
@@ -118,6 +119,7 @@ To build a 100% static binary for **Alpine Linux (`x86_64` or `aarch64`)**:
 From the browser you can:
 - **Configure Wi-Fi & Network (`wlan0`):** Switch between **DHCP Client**, **Static IPv4 Client**, and **Force Setup Access Point (`<Hostname>-Setup` @ `192.168.4.1/24`)** in a single unified card, keep your existing Wi-Fi password when changing IP modes, persist via `lbu commit`, and apply immediately (*Apply Network Now*).
 - **Switch Printer Protocols:** Select `AUTO`, `ESCPOS`, `STAR`, `ZPL`, or `EPL` (software-only, no printer EEPROM writes) and trigger a test print.
+- **Reprint Setup Wi-Fi QR:** Click **Print Setup Wi-Fi QR** to reprint the Setup-AP QR code and connection details anytime.
 - **Update Credentials:** Change the `root` password across SSH, Web UI, and `lbu`.
 
 ### SSH & Interactive Console TUIs
