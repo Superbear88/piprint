@@ -144,3 +144,4 @@ From the browser you can:
 - **SSH Access:** `ssh -p 2222 root@localhost` — Password: **`RootPass123`**
 - **Raw TCP Port:** `localhost:9100` (test with `printf 'Hello POS\n' | nc -w 1 localhost 9100`)
 - **Cleanup:** `docker rm -f printpi-sim`
+
