@@ -3,10 +3,16 @@ name: Build & Test piprint
 on:
   push:
     branches: [main, master]
+    paths-ignore:
+      - '**.md'
     tags:
       - 'v*'
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: true
 
 jobs:
   shell-overlay-test:

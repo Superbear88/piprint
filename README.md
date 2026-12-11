@@ -11,6 +11,7 @@ Zero-maintenance, 100% offline-bootable raw TCP printserver (Port `9100`, HP Jet
 
 - **100% Offline First Boot:** Downloads `socat`, `busybox-extras`, and all recursive `.apk` dependencies in a fast local temp directory and copies them cleanly onto the target's `cache/` directory — no internet connection required on the printserver.
 - **Three Ways to Build the Boot Medium:**
+- **Automatic Setup-AP Wi-Fi QR Receipt**: On first boot in Setup-AP mode (`<hostname>-Setup` @ `192.168.4.1`), `piprint` automatically prints a 1-bit raster ESC/POS Wi-Fi QR code receipt with SSID, password, Web-UI URL, and paper cut. Can be reprinted anytime via the **Print Setup Wi-Fi QR** button in the Web UI (`/cgi-bin/config.cgi`).
   1. **Rust Terminal TUI (`installer-tui/`):** Zero-dependency `ratatui` binary (~2.5 MB static `musl` executable) that runs in any terminal or SSH session on **Alpine Linux (`x86_64`/`aarch64`), Debian/Ubuntu, and macOS** without X11/Wayland/OpenGL.
   2. **Rust Desktop GUI (`installer/`):** Native `eframe`/`egui` graphical wizard for **macOS (Apple Silicon & Intel), Linux (`x86_64`), and Alpine Linux (`musl`)**.
   3. **POSIX/Bash CLI Builder (`build-alpine-ovl.sh`):** Zero-compile interactive shell builder for macOS and Linux.
